@@ -1,0 +1,85 @@
+x-npps4-image: &npps4-image
+  image: npps4-deploy:local
+  build:
+    context: ./docker
+    dockerfile: ../Dockerfile
+    args:
+      PYTHON_VERSION: "${PYTHON_VERSION:-3.15}"
+
+services:
+  watcher:
+    <<: *npps4-image
+    command: ["/usr/local/bin/entrypoint-watcher.sh"]
+    restart: unless-stopped
+    environment:
+      GIT_REPO_URL: "${GIT_REPO_URL:-}"
+      GIT_BRANCH: "${GIT_BRANCH:-main}"
+      GIT_POLL_INTERVAL: "${GIT_POLL_INTERVAL:-60}"
+      GIT_AUTH_TOKEN: "${GIT_AUTH_TOKEN:-}"
+      GIT_RESET_HARD: "${GIT_RESET_HARD:-false}"
+      CONFIG_URL: "${CONFIG_URL:-}"
+      CONFIG_AUTH_HEADER: "${CONFIG_AUTH_HEADER:-}"
+      CONFIG_POLL_INTERVAL: "${CONFIG_POLL_INTERVAL:-60}"
+      PREFLIGHT_ENABLED: "${PREFLIGHT_ENABLED:-true}"
+      PREFLIGHT_TIMEOUT: "${PREFLIGHT_TIMEOUT:-30}"
+      NPPS_KEY_PASSWORD: "${NPPS_KEY_PASSWORD:-}"
+    volumes:
+      - npps4_app:/app
+      - npps4_venv:/opt/venv
+      - ./config:/config
+      - ./runtime:/runtime
+      - ./keys:/keys:ro
+      - ./data:/live-data:ro
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/npps4-watcher-ready && test -f /app/main.py && test -x /opt/venv/bin/python && test -f /config/config.toml"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 10m
+
+  npps4:
+    <<: *npps4-image
+    command: ["/usr/local/bin/entrypoint-server.sh"]
+    restart: unless-stopped
+    stop_grace_period: "${NPPS4_STOP_GRACE_PERIOD:-30s}"
+    depends_on:
+      watcher:
+        condition: service_healthy
+    environment:
+      NPPS4_CONFIG: /config/config.toml
+      NPPS4_WORKER: "${NPPS4_WORKER:-1}"
+      NPPS4_PORT: "${NPPS4_PORT:-51376}"
+      NPPS_KEY_PASSWORD: "${NPPS_KEY_PASSWORD:-}"
+      GRACEFUL_STOP_TIMEOUT: "${GRACEFUL_STOP_TIMEOUT:-15}"
+    volumes:
+      - npps4_app:/app
+      - npps4_venv:/opt/venv:ro
+      - ./config:/config:ro
+      - ./data:/app/data
+      - ./keys:/keys:ro
+      - ./runtime:/runtime:ro
+    ports:
+      - "${NPPS4_BIND_HOST:-127.0.0.1}:${NPPS4_HOST_PORT:-51376}:${NPPS4_PORT:-51376}"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -q --fail --silent --max-time 3 --output /dev/null http://127.0.0.1:$$NPPS4_PORT/server_info.json"]
+      interval: 5s
+      timeout: 4s
+      retries: 3
+      start_period: 2m
+
+  tunnel:
+    <<: *npps4-image
+    profiles: ["temp-tunnel"]
+    command: ["/usr/local/bin/entrypoint-tunnel.sh"]
+    depends_on:
+      npps4:
+        condition: service_healthy
+    environment:
+      NPPS4_PORT: "${NPPS4_PORT:-51376}"
+      CLOUDFLARED_PROTOCOL: "${CLOUDFLARED_PROTOCOL:-auto}"
+    volumes:
+      - ./runtime:/runtime
+
+volumes:
+  npps4_app:
+  npps4_venv:
