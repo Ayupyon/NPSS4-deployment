@@ -1,0 +1,57 @@
+{
+	auto_https off
+	servers :{$CADDY_TUNNEL_PORT:8081} {
+		trusted_proxies static private_ranges
+		trusted_proxies_strict
+	}
+}
+
+(gateway_routes) {
+	redir /admin /admin/ 308
+
+	handle /__caddy_health {
+		@caddy_health {
+			path /__caddy_health
+			remote_ip 127.0.0.1 ::1
+		}
+		respond @caddy_health "ok" 200
+		respond 404
+	}
+
+	handle /api/* {
+		reverse_proxy npps4:{$ADMIN_API_PORT:51377}
+	}
+
+	handle_path /admin/* {
+		root * /srv/web-dist/current
+
+		handle /assets/* {
+			try_files {path} /.previous-1{path} /.previous-2{path} =404
+			file_server
+		}
+
+		@release_history path /.previous-* /.previous-*/*
+		handle @release_history {
+			respond 404
+		}
+
+		handle {
+			try_files {path} /index.html
+			file_server
+		}
+	}
+
+	handle {
+		reverse_proxy npps4:{$NPPS4_PORT:51376} {
+			header_up -X-Forwarded-Prefix
+		}
+	}
+}
+
+:{$CADDY_PORT:8080} {
+	import gateway_routes
+}
+
+:{$CADDY_TUNNEL_PORT:8081} {
+	import gateway_routes
+}

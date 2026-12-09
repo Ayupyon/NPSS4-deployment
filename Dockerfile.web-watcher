@@ -1,0 +1,11 @@
+ARG NODE_VERSION=22
+FROM node:${NODE_VERSION}-alpine
+
+RUN apk add --no-cache bash ca-certificates coreutils flock git tini \
+    && mkdir -p /web-repo /srv/web-dist /runtime
+
+COPY entrypoint-web-watcher.sh /usr/local/bin/
+RUN chmod 0755 /usr/local/bin/entrypoint-web-watcher.sh
+
+WORKDIR /web-repo
+ENTRYPOINT ["/sbin/tini", "-g", "--", "/usr/local/bin/entrypoint-web-watcher.sh"]

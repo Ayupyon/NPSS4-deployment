@@ -13,7 +13,7 @@ RUN apt-get update \
         --output /usr/local/bin/cloudflared \
     && chmod 0755 /usr/local/bin/cloudflared
 
-COPY entrypoint-watcher.sh entrypoint-server.sh entrypoint-tunnel.sh /usr/local/bin/
+COPY entrypoint-watcher.sh entrypoint-server.sh entrypoint-admin-api.sh entrypoint-tunnel.sh /usr/local/bin/
 RUN chmod 0755 /usr/local/bin/entrypoint-*.sh \
     && mkdir -p /app /opt/venv /config /runtime /keys
 

@@ -5,7 +5,7 @@ umask 022
 runtime=/runtime
 url_file=$runtime/tunnel-url.txt
 state_file=$runtime/tunnel-state.json
-target="http://npps4:${NPPS4_PORT:-51376}"
+target="http://caddy:${CADDY_TUNNEL_PORT:-8081}"
 protocol=${CLOUDFLARED_PROTOCOL:-auto}
 url_pattern='https://[a-z0-9-]+\.trycloudflare\.com'
 started_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
@@ -32,6 +32,7 @@ status, url, target, started_at, container_id = sys.argv[1:]
 print(json.dumps({
     "status": status,
     "url": url or None,
+    "admin_url": f"{url}/admin/" if url else None,
     "server_info_url": f"{url}/server_info.json" if url else None,
     "target": target,
     "started_at": started_at,

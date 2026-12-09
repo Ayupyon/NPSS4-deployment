@@ -14,7 +14,7 @@ Usage: npps4-ctl.sh [--no-sudo] <command> [options]
   restart [--use-temporary-url]
   status
   url
-  logs [npps4|watcher|tunnel] [-f|--follow]
+  logs [npps4|admin-api|web-watcher|caddy|watcher|tunnel] [-f|--follow]
 
 Docker commands use sudo by default. Pass --no-sudo before or after the command to disable it.
 USAGE
@@ -55,7 +55,7 @@ require_compose() {
 }
 
 require_env() {
-    [[ -f .env ]] || die 'Create .env from .env.example and set GIT_REPO_URL and CONFIG_URL.'
+    [[ -f .env ]] || die 'Create .env from .env.example and set GIT_REPO_URL, CONFIG_URL, and WEB_GIT_REPO_URL.'
 }
 
 read_url() {
@@ -93,8 +93,8 @@ wait_for_tunnel() {
     local deadline=$(( SECONDS + timeout ))
     while :; do
         if url=$(read_url "$expected_container"); then
-            printf 'Temporary public URL: %s\nClient configuration URL: %s/server_info.json\nSaved to: ./%s\n' \
-                "$url" "$url" "$url_file"
+            printf 'Temporary public URL: %s\nClient configuration URL: %s/server_info.json\nAdmin URL: %s/admin/\nSaved to: ./%s\n' \
+                "$url" "$url" "$url" "$url_file"
             return 0
         fi
         exited=$(compose --profile temp-tunnel ps --status exited --services tunnel) || return 1
@@ -173,7 +173,7 @@ while (( $# > 0 )); do
             shift
             ;;
         logs:-f|logs:--follow) follow=true ;;
-        logs:npps4|logs:watcher|logs:tunnel)
+        logs:npps4|logs:admin-api|logs:web-watcher|logs:caddy|logs:watcher|logs:tunnel)
             [[ -z $service ]] || usage_error 'Specify at most one service for logs.'
             service=$1
             ;;
@@ -218,8 +218,27 @@ case $command in
                 }
             ' runtime/preflight-status.json
         fi
+        if [[ -f runtime/web-git-revision.txt ]]; then
+            printf 'Web Git revision: %s\n' "$(<runtime/web-git-revision.txt)"
+        fi
+        if [[ -f runtime/web-build-status.json ]]; then
+            awk -F '"' '
+                $2 == "status" { status = $4 }
+                $2 == "checked_at" { checked_at = $4 }
+                $2 == "revision" { revision = $4 }
+                $2 == "reason" { reason = $4 }
+                END {
+                    if (status != "") {
+                        printf "Web build: %s (%s", toupper(status), reason
+                        if (revision != "")
+                            printf ", revision %s", revision
+                        printf ", checked %s)\n", checked_at
+                    }
+                }
+            ' runtime/web-build-status.json
+        fi
         if url=$(read_url); then
-            printf 'Temporary public URL: %s\n' "$url"
+            printf 'Temporary public URL: %s\nAdmin URL: %s/admin/\n' "$url" "$url"
         fi
         ;;
     logs)

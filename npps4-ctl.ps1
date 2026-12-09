@@ -10,7 +10,7 @@ Usage: npps4-ctl.ps1 start [-UseTemporaryUrl|--use-temporary-url]
        npps4-ctl.ps1 restart [-UseTemporaryUrl|--use-temporary-url]
        npps4-ctl.ps1 status
        npps4-ctl.ps1 url
-       npps4-ctl.ps1 logs [npps4|watcher|tunnel] [-Follow|-f|--follow]
+       npps4-ctl.ps1 logs [npps4|admin-api|web-watcher|caddy|watcher|tunnel] [-Follow|-f|--follow]
 '@
 }
 
@@ -23,7 +23,7 @@ function Invoke-Compose {
 
 function Assert-EnvFile {
     if (-not (Test-Path -LiteralPath '.env' -PathType Leaf)) {
-        throw 'Create .env from .env.example and set GIT_REPO_URL and CONFIG_URL.'
+        throw 'Create .env from .env.example and set GIT_REPO_URL, CONFIG_URL, and WEB_GIT_REPO_URL.'
     }
 }
 
@@ -89,6 +89,7 @@ function Wait-Tunnel([int]$Timeout, [string]$ExpectedContainerId) {
         if ($publicUrl) {
             "Temporary public URL: $publicUrl"
             "Client configuration URL: $publicUrl/server_info.json"
+            "Admin URL: $publicUrl/admin/"
             'Saved to: ./runtime/tunnel-url.txt'
             return
         }
@@ -180,7 +181,7 @@ try {
                 }
             }
             '^logs/(-Follow|--follow|-f)$' { $followLogs = $true }
-            '^logs/(npps4|watcher|tunnel)$' {
+            '^logs/(npps4|admin-api|web-watcher|caddy|watcher|tunnel)$' {
                 if ($service) {
                     throw 'Specify at most one service for logs.'
                 }
@@ -248,9 +249,31 @@ try {
                     'Preflight check: status unavailable'
                 }
             }
+            if (Test-Path -LiteralPath 'runtime/web-git-revision.txt' -PathType Leaf) {
+                "Web Git revision: $((Get-Content -LiteralPath 'runtime/web-git-revision.txt' -Raw).Trim())"
+            }
+            if (Test-Path -LiteralPath 'runtime/web-build-status.json' -PathType Leaf) {
+                try {
+                    $webBuild = Get-Content -LiteralPath 'runtime/web-build-status.json' -Raw | ConvertFrom-Json
+                    $checkedAt = $webBuild.checked_at
+                    if ($checkedAt -is [DateTime]) {
+                        $checkedAt = $checkedAt.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+                    }
+                    if ($webBuild.status) {
+                        $detail = $webBuild.reason
+                        if ($webBuild.revision) {
+                            $detail += ", revision $($webBuild.revision)"
+                        }
+                        "Web build: $($webBuild.status.ToUpperInvariant()) ($detail, checked $checkedAt)"
+                    }
+                } catch {
+                    'Web build: status unavailable'
+                }
+            }
             $publicUrl = Get-TunnelUrl
             if ($publicUrl) {
                 "Temporary public URL: $publicUrl"
+                "Admin URL: $publicUrl/admin/"
             }
         }
         'url' {
