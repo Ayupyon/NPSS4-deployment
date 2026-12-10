@@ -2,11 +2,11 @@ x-proxy-env: &proxy-env
   HTTP_PROXY: "${HTTP_PROXY:-}"
   HTTPS_PROXY: "${HTTPS_PROXY:-}"
   ALL_PROXY: "${ALL_PROXY:-}"
-  NO_PROXY: "${NO_PROXY:-localhost,127.0.0.1,::1,npps4,admin-api,caddy,config-watcher,web-watcher}"
+  NO_PROXY: "${NO_PROXY:-localhost,127.0.0.1,::1,npps4,admin-api,caddy,config-watcher,web-watcher,assets-watcher}"
   http_proxy: "${HTTP_PROXY:-}"
   https_proxy: "${HTTPS_PROXY:-}"
   all_proxy: "${ALL_PROXY:-}"
-  no_proxy: "${NO_PROXY:-localhost,127.0.0.1,::1,npps4,admin-api,caddy,config-watcher,web-watcher}"
+  no_proxy: "${NO_PROXY:-localhost,127.0.0.1,::1,npps4,admin-api,caddy,config-watcher,web-watcher,assets-watcher}"
 
 services:
   config-watcher:
@@ -51,6 +51,7 @@ services:
       - ./data:/app/data
       - ./keys:/keys:ro
       - ./runtime:/runtime:ro
+      - game_assets:/srv/game-assets:ro
     ports:
       - "${NPPS4_BIND_HOST:-127.0.0.1}:${NPPS4_HOST_PORT:-51376}:${NPPS4_PORT:-51376}"
     healthcheck:
@@ -77,6 +78,7 @@ services:
       NPPS4_CONFIG_ADMIN_API_HOST: "0.0.0.0"
       NPPS4_CONFIG_ADMIN_API_PORT: "${ADMIN_API_PORT:-51377}"
       ADMIN_API_PORT: "${ADMIN_API_PORT:-51377}"
+      STATIC_ASSETS_GITHUB_TOKEN: "${STATIC_ASSETS_GITHUB_TOKEN:-}"
       NPPS_KEY_PASSWORD: "${NPPS_KEY_PASSWORD:-}"
       GRACEFUL_STOP_TIMEOUT: "${GRACEFUL_STOP_TIMEOUT:-15}"
     volumes:
@@ -84,7 +86,8 @@ services:
       - ./config:/config:ro
       - ./data:/app/data
       - ./keys:/keys:ro
-      - ./runtime:/runtime:ro
+      - ./runtime:/runtime:rw
+      - game_assets:/srv/game-assets:ro
     healthcheck:
       test: ["CMD-SHELL", "curl -q --fail --silent --max-time 3 --output /dev/null http://127.0.0.1:$$ADMIN_API_PORT/api/v1/health"]
       interval: 5s
@@ -138,6 +141,22 @@ services:
       retries: 3
       start_period: 10m
 
+  assets-watcher:
+    build:
+      context: ./docker
+      dockerfile: ../Dockerfile.assets-watcher
+      args: *proxy-env
+    restart: unless-stopped
+    environment:
+      <<: *proxy-env
+      STATIC_ASSETS_MANIFEST_URL: "${STATIC_ASSETS_MANIFEST_URL:-}"
+      STATIC_ASSETS_POLL_INTERVAL: "${STATIC_ASSETS_POLL_INTERVAL:-60}"
+      STATIC_ASSETS_TOKEN: "${STATIC_ASSETS_TOKEN:-}"
+      STATIC_ASSETS_SYNC_TRIGGER: "${STATIC_ASSETS_SYNC_TRIGGER:-/runtime/assets-sync.trigger}"
+    volumes:
+      - game_assets:/srv/game-assets
+      - ./runtime:/runtime:rw
+
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
@@ -156,6 +175,7 @@ services:
     volumes:
       - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
       - web_dist:/srv/web-dist:ro
+      - game_assets:/srv/game-assets:ro
     ports:
       - "${CADDY_BIND_HOST:-127.0.0.1}:${CADDY_HOST_PORT:-8080}:${CADDY_PORT:-8080}"
     healthcheck:
@@ -181,4 +201,5 @@ services:
       - ./runtime:/runtime
 
 volumes:
+  game_assets:
   web_dist:

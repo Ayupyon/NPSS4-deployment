@@ -22,6 +22,26 @@
 		reverse_proxy npps4:{$ADMIN_API_PORT:51377}
 	}
 
+	handle /game-assets {
+		respond 404
+	}
+
+	handle_path /game-assets/* {
+		root * /srv/game-assets
+
+		@public_game_asset {
+			path_regexp ^/[A-Za-z0-9_][A-Za-z0-9_.-]*/(assets|client)/([^/]+/)*[^/]+$
+			not path_regexp (?i)(/\.previous-[^/]*|/\.{1,2}|/beatmaps|/[^/]*\.db_|/(catalog_meta|assets_manifest|manifest)\.json)(/|$)
+		}
+		handle @public_game_asset {
+			try_files /current{path} /current/.previous-1{path} =404
+			file_server
+		}
+		handle {
+			respond 404
+		}
+	}
+
 	handle_path /admin/* {
 		root * /srv/web-dist/current
 

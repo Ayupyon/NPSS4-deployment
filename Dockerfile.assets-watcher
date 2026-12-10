@@ -1,0 +1,6 @@
+FROM alpine:3.21
+
+RUN apk add --no-cache bash ca-certificates curl python3 tini
+COPY entrypoint-assets-watcher.sh assets-watcher.py /usr/local/bin/
+RUN chmod 0755 /usr/local/bin/entrypoint-assets-watcher.sh
+ENTRYPOINT ["/sbin/tini", "-g", "--", "/usr/local/bin/entrypoint-assets-watcher.sh"]
