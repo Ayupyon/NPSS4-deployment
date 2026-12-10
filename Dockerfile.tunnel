@@ -1,0 +1,9 @@
+ARG CLOUDFLARED_VERSION=2026.12.0
+FROM cloudflare/cloudflared:${CLOUDFLARED_VERSION} AS cloudflared
+FROM alpine:3.21
+
+RUN apk add --no-cache bash ca-certificates curl jq tini
+COPY --from=cloudflared /usr/local/bin/cloudflared /usr/local/bin/cloudflared
+COPY entrypoint-tunnel.sh /usr/local/bin/
+RUN chmod 0755 /usr/local/bin/entrypoint-tunnel.sh
+ENTRYPOINT ["/sbin/tini", "-g", "--", "/usr/local/bin/entrypoint-tunnel.sh"]

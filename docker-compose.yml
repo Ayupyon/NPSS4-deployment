@@ -1,49 +1,43 @@
-x-npps4-image: &npps4-image
-  image: npps4-deploy:local
-  build:
-    context: ./docker
-    dockerfile: ../Dockerfile
-    args:
-      PYTHON_VERSION: "${PYTHON_VERSION:-3.15}"
+x-proxy-env: &proxy-env
+  HTTP_PROXY: "${HTTP_PROXY:-}"
+  HTTPS_PROXY: "${HTTPS_PROXY:-}"
+  ALL_PROXY: "${ALL_PROXY:-}"
+  NO_PROXY: "${NO_PROXY:-localhost,127.0.0.1,::1,npps4,admin-api,caddy,config-watcher,web-watcher}"
+  http_proxy: "${HTTP_PROXY:-}"
+  https_proxy: "${HTTPS_PROXY:-}"
+  all_proxy: "${ALL_PROXY:-}"
+  no_proxy: "${NO_PROXY:-localhost,127.0.0.1,::1,npps4,admin-api,caddy,config-watcher,web-watcher}"
 
 services:
-  watcher:
-    <<: *npps4-image
-    command: ["/usr/local/bin/entrypoint-watcher.sh"]
+  config-watcher:
+    image: "${SERVER_IMAGE:?Set SERVER_IMAGE in .env}"
+    command: ["/usr/local/bin/entrypoint-config-watcher.sh"]
     restart: unless-stopped
     environment:
-      GIT_REPO_URL: "${GIT_REPO_URL:-}"
-      GIT_BRANCH: "${GIT_BRANCH:-main}"
-      GIT_POLL_INTERVAL: "${GIT_POLL_INTERVAL:-60}"
-      GIT_AUTH_TOKEN: "${GIT_AUTH_TOKEN:-}"
-      GIT_RESET_HARD: "${GIT_RESET_HARD:-false}"
-      CONFIG_URL: "${CONFIG_URL:-}"
-      CONFIG_AUTH_HEADER: "${CONFIG_AUTH_HEADER:-}"
+      <<: *proxy-env
+      CONFIG_URL: "${CONFIG_URL:?Set CONFIG_URL in .env}"
       CONFIG_POLL_INTERVAL: "${CONFIG_POLL_INTERVAL:-60}"
-      PREFLIGHT_ENABLED: "${PREFLIGHT_ENABLED:-true}"
-      PREFLIGHT_TIMEOUT: "${PREFLIGHT_TIMEOUT:-30}"
+      CONFIG_AUTH_HEADER: "${CONFIG_AUTH_HEADER:-}"
       NPPS_KEY_PASSWORD: "${NPPS_KEY_PASSWORD:-}"
     volumes:
-      - npps4_app:/app
-      - npps4_venv:/opt/venv
+      - ./docker/entrypoint-config-watcher.sh:/usr/local/bin/entrypoint-config-watcher.sh:ro
       - ./config:/config
-      - ./runtime:/runtime
       - ./keys:/keys:ro
-      - ./data:/live-data:ro
+      - ./runtime:/runtime
     healthcheck:
-      test: ["CMD-SHELL", "test -f /tmp/npps4-watcher-ready && test -f /app/main.py && test -x /opt/venv/bin/python && test -f /config/config.toml"]
+      test: ["CMD-SHELL", "test -f /tmp/npps4-config-watcher-ready && test -f /config/config.toml"]
       interval: 5s
       timeout: 3s
       retries: 3
       start_period: 10m
 
   npps4:
-    <<: *npps4-image
+    image: "${SERVER_IMAGE:?Set SERVER_IMAGE in .env}"
     command: ["/usr/local/bin/entrypoint-server.sh"]
     restart: unless-stopped
     stop_grace_period: "${NPPS4_STOP_GRACE_PERIOD:-30s}"
     depends_on:
-      watcher:
+      config-watcher:
         condition: service_healthy
     environment:
       NPPS4_CONFIG: /config/config.toml
@@ -52,8 +46,7 @@ services:
       NPPS_KEY_PASSWORD: "${NPPS_KEY_PASSWORD:-}"
       GRACEFUL_STOP_TIMEOUT: "${GRACEFUL_STOP_TIMEOUT:-15}"
     volumes:
-      - npps4_app:/app
-      - npps4_venv:/opt/venv:ro
+      - ./docker/entrypoint-server.sh:/usr/local/bin/entrypoint-server.sh:ro
       - ./config:/config:ro
       - ./data:/app/data
       - ./keys:/keys:ro
@@ -68,13 +61,13 @@ services:
       start_period: 2m
 
   admin-api:
-    <<: *npps4-image
+    image: "${SERVER_IMAGE:?Set SERVER_IMAGE in .env}"
     command: ["/usr/local/bin/entrypoint-admin-api.sh"]
     restart: unless-stopped
     stop_grace_period: "${NPPS4_STOP_GRACE_PERIOD:-30s}"
     network_mode: "service:npps4"
     depends_on:
-      watcher:
+      config-watcher:
         condition: service_healthy
       npps4:
         condition: service_started
@@ -87,8 +80,7 @@ services:
       NPPS_KEY_PASSWORD: "${NPPS_KEY_PASSWORD:-}"
       GRACEFUL_STOP_TIMEOUT: "${GRACEFUL_STOP_TIMEOUT:-15}"
     volumes:
-      - npps4_app:/app
-      - npps4_venv:/opt/venv:ro
+      - ./docker/entrypoint-admin-api.sh:/usr/local/bin/entrypoint-admin-api.sh:ro
       - ./config:/config:ro
       - ./data:/app/data
       - ./keys:/keys:ro
@@ -100,26 +92,47 @@ services:
       retries: 3
       start_period: 2m
 
+  image-updater:
+    build:
+      context: ./docker
+      dockerfile: ../Dockerfile.image-updater
+      args: *proxy-env
+    restart: unless-stopped
+    depends_on:
+      config-watcher:
+        condition: service_healthy
+      npps4:
+        condition: service_started
+      admin-api:
+        condition: service_started
+    environment:
+      <<: *proxy-env
+      SERVER_IMAGE: "${SERVER_IMAGE:?Set SERVER_IMAGE in .env}"
+      IMAGE_POLL_INTERVAL: "${IMAGE_POLL_INTERVAL:-120}"
+      CONFIG_URL: "${CONFIG_URL:?Set CONFIG_URL in .env}"
+      NPPS_KEY_PASSWORD: "${NPPS_KEY_PASSWORD:-}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - .:/deploy:ro
+      - ./runtime:/runtime
+
   web-watcher:
     build:
       context: ./docker
       dockerfile: ../Dockerfile.web-watcher
-      args:
-        NODE_VERSION: "${NODE_VERSION:-22}"
+      args: *proxy-env
     restart: unless-stopped
     environment:
-      WEB_GIT_REPO_URL: "${WEB_GIT_REPO_URL:-}"
-      WEB_GIT_BRANCH: "${WEB_GIT_BRANCH:-main}"
-      WEB_GIT_POLL_INTERVAL: "${WEB_GIT_POLL_INTERVAL:-60}"
-      WEB_GIT_AUTH_TOKEN: "${WEB_GIT_AUTH_TOKEN:-}"
-      WEB_GIT_RESET_HARD: "${WEB_GIT_RESET_HARD:-false}"
-      WEB_BASE_PATH: "${WEB_BASE_PATH-/admin/}"
+      <<: *proxy-env
+      WEB_MANIFEST_URL: "${WEB_MANIFEST_URL:?Set WEB_MANIFEST_URL in .env}"
+      WEB_ARCHIVE_URL: "${WEB_ARCHIVE_URL:-}"
+      WEB_POLL_INTERVAL: "${WEB_POLL_INTERVAL:-120}"
+      WEB_AUTH_HEADER: "${WEB_AUTH_HEADER:-}"
     volumes:
-      - web_repo:/web-repo
       - web_dist:/srv/web-dist
       - ./runtime:/runtime
     healthcheck:
-      test: ["CMD-SHELL", "test -f /tmp/npps4-web-watcher-ready && test -f /srv/web-dist/current/index.html"]
+      test: ["CMD-SHELL", "test -f /tmp/npps4-web-watcher-ready && test -s /srv/web-dist/current/index.html"]
       interval: 5s
       timeout: 3s
       retries: 3
@@ -152,20 +165,20 @@ services:
       retries: 3
 
   tunnel:
-    <<: *npps4-image
+    build:
+      context: ./docker
+      dockerfile: ../Dockerfile.tunnel
+      args: *proxy-env
     profiles: ["temp-tunnel"]
-    command: ["/usr/local/bin/entrypoint-tunnel.sh"]
     depends_on:
       caddy:
         condition: service_healthy
     environment:
+      <<: *proxy-env
       CADDY_TUNNEL_PORT: "${CADDY_TUNNEL_PORT:-8081}"
       CLOUDFLARED_PROTOCOL: "${CLOUDFLARED_PROTOCOL:-auto}"
     volumes:
       - ./runtime:/runtime
 
 volumes:
-  npps4_app:
-  npps4_venv:
-  web_repo:
   web_dist:

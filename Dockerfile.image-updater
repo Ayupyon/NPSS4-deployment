@@ -1,0 +1,6 @@
+FROM docker:cli
+
+RUN apk add --no-cache bash flock jq tini
+COPY entrypoint-image-updater.sh /usr/local/bin/
+RUN chmod 0755 /usr/local/bin/entrypoint-image-updater.sh
+ENTRYPOINT ["/sbin/tini", "-g", "--", "/usr/local/bin/entrypoint-image-updater.sh"]

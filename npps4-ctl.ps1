@@ -5,12 +5,12 @@ $PSNativeCommandUseErrorActionPreference = $false
 function Show-Usage {
     @'
 Usage: npps4-ctl.ps1 start [-UseTemporaryUrl|--use-temporary-url]
-                          [-ConfigUrl|--config-url URL] [-Branch|--branch BRANCH] [-Build|--build]
+                          [-ConfigUrl|--config-url URL] [-Build|--build]
        npps4-ctl.ps1 stop
        npps4-ctl.ps1 restart [-UseTemporaryUrl|--use-temporary-url]
        npps4-ctl.ps1 status
        npps4-ctl.ps1 url
-       npps4-ctl.ps1 logs [npps4|admin-api|web-watcher|caddy|watcher|tunnel] [-Follow|-f|--follow]
+       npps4-ctl.ps1 logs [npps4|admin-api|config-watcher|image-updater|web-watcher|caddy|tunnel] [-Follow|-f|--follow]
 '@
 }
 
@@ -23,7 +23,7 @@ function Invoke-Compose {
 
 function Assert-EnvFile {
     if (-not (Test-Path -LiteralPath '.env' -PathType Leaf)) {
-        throw 'Create .env from .env.example and set GIT_REPO_URL, CONFIG_URL, and WEB_GIT_REPO_URL.'
+        throw 'Create .env from .env.example and set SERVER_IMAGE, CONFIG_URL, and WEB_MANIFEST_URL.'
     }
 }
 
@@ -104,6 +104,15 @@ function Wait-Tunnel([int]$Timeout, [string]$ExpectedContainerId) {
     } while ($true)
 }
 
+function Show-StatusFile([string]$Label, [string]$Path) {
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        $content = Get-Content -LiteralPath $Path -Raw
+        if ($null -ne $content) {
+            "${Label}: $($content.Trim())"
+        }
+    }
+}
+
 function Stop-Stack {
     Invoke-Compose --profile temp-tunnel stop
     Clear-TunnelUrl
@@ -111,6 +120,7 @@ function Stop-Stack {
 
 function Start-Stack {
     Assert-EnvFile
+    Invoke-Compose config --quiet
     foreach ($directory in 'data', 'keys', 'config', 'runtime') {
         [void][IO.Directory]::CreateDirectory((Join-Path $PSScriptRoot $directory))
     }
@@ -128,7 +138,7 @@ function Start-Stack {
         Clear-TunnelUrl
     }
 
-    $composeArguments += @('up', '-d')
+    $composeArguments += @('up', '-d', '--pull', 'missing')
     if ($buildImage) {
         $composeArguments += '--build'
     }
@@ -169,19 +179,15 @@ try {
         switch -Regex ("$command/$argument") {
             '^(start|restart)/(-UseTemporaryUrl|--use-temporary-url)$' { $temporaryUrl = $true }
             '^start/(-Build|--build)$' { $buildImage = $true }
-            '^start/(-ConfigUrl|--config-url|-Branch|--branch)$' {
+            '^start/(-ConfigUrl|--config-url)$' {
                 $index++
                 if ($index -ge $args.Count -or -not $args[$index] -or $args[$index] -like '-*') {
                     throw "$argument requires a value."
                 }
-                if ($argument -in @('-ConfigUrl', '--config-url')) {
-                    $overrides['CONFIG_URL'] = $args[$index]
-                } else {
-                    $overrides['GIT_BRANCH'] = $args[$index]
-                }
+                $overrides['CONFIG_URL'] = $args[$index]
             }
             '^logs/(-Follow|--follow|-f)$' { $followLogs = $true }
-            '^logs/(npps4|admin-api|web-watcher|caddy|watcher|tunnel)$' {
+            '^logs/(npps4|admin-api|config-watcher|image-updater|web-watcher|caddy|tunnel)$' {
                 if ($service) {
                     throw 'Specify at most one service for logs.'
                 }
@@ -224,52 +230,12 @@ try {
         }
         'status' {
             Invoke-Compose --profile temp-tunnel ps -a
-            if (Test-Path -LiteralPath 'runtime/git-revision.txt' -PathType Leaf) {
-                "Git revision: $((Get-Content -LiteralPath 'runtime/git-revision.txt' -Raw).Trim())"
-            }
-            if (Test-Path -LiteralPath 'runtime/config-updated.txt' -PathType Leaf) {
-                "Config updated: $((Get-Content -LiteralPath 'runtime/config-updated.txt' -Raw).Trim())"
-            }
-            if (Test-Path -LiteralPath 'runtime/preflight-status.json' -PathType Leaf) {
-                try {
-                    $preflight = Get-Content -LiteralPath 'runtime/preflight-status.json' -Raw | ConvertFrom-Json
-                    $checkedAt = $preflight.checked_at
-                    if ($checkedAt -is [DateTime]) {
-                        $checkedAt = $checkedAt.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
-                    }
-                    switch ($preflight.status) {
-                        'failed' {
-                            "Preflight check: FAILED ($($preflight.reason), revision $($preflight.revision), checked $checkedAt)"
-                        }
-                        { $_ -in @('passed', 'skipped') } {
-                            "Preflight check: $($preflight.status) ($checkedAt)"
-                        }
-                    }
-                } catch {
-                    'Preflight check: status unavailable'
-                }
-            }
-            if (Test-Path -LiteralPath 'runtime/web-git-revision.txt' -PathType Leaf) {
-                "Web Git revision: $((Get-Content -LiteralPath 'runtime/web-git-revision.txt' -Raw).Trim())"
-            }
-            if (Test-Path -LiteralPath 'runtime/web-build-status.json' -PathType Leaf) {
-                try {
-                    $webBuild = Get-Content -LiteralPath 'runtime/web-build-status.json' -Raw | ConvertFrom-Json
-                    $checkedAt = $webBuild.checked_at
-                    if ($checkedAt -is [DateTime]) {
-                        $checkedAt = $checkedAt.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
-                    }
-                    if ($webBuild.status) {
-                        $detail = $webBuild.reason
-                        if ($webBuild.revision) {
-                            $detail += ", revision $($webBuild.revision)"
-                        }
-                        "Web build: $($webBuild.status.ToUpperInvariant()) ($detail, checked $checkedAt)"
-                    }
-                } catch {
-                    'Web build: status unavailable'
-                }
-            }
+            Show-StatusFile 'Server image revision' 'runtime/server-image-revision.txt'
+            Show-StatusFile 'Image update status' 'runtime/image-update-status.json'
+            Show-StatusFile 'Config updated' 'runtime/config-updated.txt'
+            Show-StatusFile 'Config update status' 'runtime/config-status.json'
+            Show-StatusFile 'Web revision' 'runtime/web-revision.txt'
+            Show-StatusFile 'Web deploy status' 'runtime/web-deploy-status.json'
             $publicUrl = Get-TunnelUrl
             if ($publicUrl) {
                 "Temporary public URL: $publicUrl"

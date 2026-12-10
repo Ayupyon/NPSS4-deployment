@@ -9,12 +9,12 @@ usage() {
     cat <<'USAGE'
 Usage: npps4-ctl.sh [--no-sudo] <command> [options]
 
-  start [--use-temporary-url] [--config-url URL] [--branch BRANCH] [--build]
+  start [--use-temporary-url] [--config-url URL] [--build]
   stop
   restart [--use-temporary-url]
   status
   url
-  logs [npps4|admin-api|web-watcher|caddy|watcher|tunnel] [-f|--follow]
+  logs [npps4|admin-api|config-watcher|image-updater|web-watcher|caddy|tunnel] [-f|--follow]
 
 Docker commands use sudo by default. Pass --no-sudo before or after the command to disable it.
 USAGE
@@ -34,8 +34,8 @@ usage_error() {
 docker_cli() {
     if [[ $use_sudo == false ]]; then
         docker "$@"
-    elif [[ -n ${CONFIG_URL+x} || -n ${GIT_BRANCH+x} ]]; then
-        sudo --preserve-env=CONFIG_URL,GIT_BRANCH docker "$@"
+    elif [[ -n ${CONFIG_URL+x} ]]; then
+        sudo --preserve-env=CONFIG_URL docker "$@"
     else
         sudo docker "$@"
     fi
@@ -55,7 +55,7 @@ require_compose() {
 }
 
 require_env() {
-    [[ -f .env ]] || die 'Create .env from .env.example and set GIT_REPO_URL, CONFIG_URL, and WEB_GIT_REPO_URL.'
+    [[ -f .env ]] || die 'Create .env from .env.example and set SERVER_IMAGE, CONFIG_URL, and WEB_MANIFEST_URL.'
 }
 
 read_url() {
@@ -104,6 +104,13 @@ wait_for_tunnel() {
     done
 }
 
+show_status() {
+    local label=$1 file=$2
+    if [[ -r $file ]]; then
+        printf '%s: %s\n' "$label" "$(<"$file")"
+    fi
+}
+
 stop_stack() {
     compose --profile temp-tunnel stop
     rm -f -- "$url_file"
@@ -111,8 +118,9 @@ stop_stack() {
 
 start_stack() {
     local timeout previous_container current_container expected_container=''
-    local -a compose_arguments=(up -d)
+    local -a compose_arguments=(up -d --pull missing)
     require_env
+    compose config --quiet
     mkdir -p data keys config runtime
 
     if [[ $build == true ]]; then
@@ -163,17 +171,13 @@ while (( $# > 0 )); do
         *:--no-sudo) use_sudo=false ;;
         start:--use-temporary-url|restart:--use-temporary-url) temporary_url=true ;;
         start:--build) build=true ;;
-        start:--config-url|start:--branch)
+        start:--config-url)
             [[ $# -ge 2 && -n $2 && $2 != -* ]] || usage_error "$1 requires a value."
-            if [[ $1 == --config-url ]]; then
-                export CONFIG_URL="$2"
-            else
-                export GIT_BRANCH="$2"
-            fi
+            export CONFIG_URL="$2"
             shift
             ;;
         logs:-f|logs:--follow) follow=true ;;
-        logs:npps4|logs:admin-api|logs:web-watcher|logs:caddy|logs:watcher|logs:tunnel)
+        logs:npps4|logs:admin-api|logs:config-watcher|logs:image-updater|logs:web-watcher|logs:caddy|logs:tunnel)
             [[ -z $service ]] || usage_error 'Specify at most one service for logs.'
             service=$1
             ;;
@@ -198,45 +202,12 @@ case $command in
         ;;
     status)
         compose --profile temp-tunnel ps -a
-        if [[ -f runtime/git-revision.txt ]]; then
-            printf 'Git revision: %s\n' "$(<runtime/git-revision.txt)"
-        fi
-        if [[ -f runtime/config-updated.txt ]]; then
-            printf 'Config updated: %s\n' "$(<runtime/config-updated.txt)"
-        fi
-        if [[ -f runtime/preflight-status.json ]]; then
-            awk -F '"' '
-                $2 == "status" { status = $4 }
-                $2 == "checked_at" { checked_at = $4 }
-                $2 == "revision" { revision = $4 }
-                $2 == "reason" { reason = $4 }
-                END {
-                    if (status == "failed")
-                        printf "Preflight check: FAILED (%s, revision %s, checked %s)\n", reason, revision, checked_at
-                    else if (status == "passed" || status == "skipped")
-                        printf "Preflight check: %s (%s)\n", status, checked_at
-                }
-            ' runtime/preflight-status.json
-        fi
-        if [[ -f runtime/web-git-revision.txt ]]; then
-            printf 'Web Git revision: %s\n' "$(<runtime/web-git-revision.txt)"
-        fi
-        if [[ -f runtime/web-build-status.json ]]; then
-            awk -F '"' '
-                $2 == "status" { status = $4 }
-                $2 == "checked_at" { checked_at = $4 }
-                $2 == "revision" { revision = $4 }
-                $2 == "reason" { reason = $4 }
-                END {
-                    if (status != "") {
-                        printf "Web build: %s (%s", toupper(status), reason
-                        if (revision != "")
-                            printf ", revision %s", revision
-                        printf ", checked %s)\n", checked_at
-                    }
-                }
-            ' runtime/web-build-status.json
-        fi
+        show_status 'Server image revision' runtime/server-image-revision.txt
+        show_status 'Image update status' runtime/image-update-status.json
+        show_status 'Config updated' runtime/config-updated.txt
+        show_status 'Config update status' runtime/config-status.json
+        show_status 'Web revision' runtime/web-revision.txt
+        show_status 'Web deploy status' runtime/web-deploy-status.json
         if url=$(read_url); then
             printf 'Temporary public URL: %s\nAdmin URL: %s/admin/\n' "$url" "$url"
         fi

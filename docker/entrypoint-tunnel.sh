@@ -24,27 +24,21 @@ atomic_write() {
 write_state() {
     local status=$1 url=${2:-}
     local state
-    state=$(python - "$status" "$url" "$target" "$started_at" "$HOSTNAME" <<'PYTHON'
-import json
-import sys
-
-status, url, target, started_at, container_id = sys.argv[1:]
-print(json.dumps({
-    "status": status,
-    "url": url or None,
-    "admin_url": f"{url}/admin/" if url else None,
-    "server_info_url": f"{url}/server_info.json" if url else None,
-    "target": target,
-    "started_at": started_at,
-    "container_id": container_id,
-}, indent=2))
-PYTHON
-    ) || return 1
+    state=$(jq -n --arg status "$status" --arg url "$url" --arg target "$target" \
+        --arg started_at "$started_at" --arg container_id "$HOSTNAME" '
+        {
+            $status,
+            url: (if $url == "" then null else $url end),
+            admin_url: (if $url == "" then null else $url + "/admin/" end),
+            server_info_url: (if $url == "" then null else $url + "/server_info.json" end),
+            $target, $started_at, $container_id
+        }
+    ') || return 1
     atomic_write "$state_file" "$state"
 }
 
 # ShellCheck cannot follow the EXIT trap to this function.
-# shellcheck disable=SC2329
+# shellcheck disable=SC2317,SC2329
 cleanup() {
     rm -f -- "$url_file" "$url_file.tmp" || :
     write_state stopped "$published_url" || :
@@ -83,16 +77,14 @@ start_probe() {
 
 valid_server_info() {
     [[ $(<"$scratch/status") == 200 ]] &&
-        python - "$scratch/response.json" >/dev/null 2>&1 <<'PYTHON'
-import json
-import sys
-
-def reject_constant(value):
-    raise ValueError(value)
-
-with open(sys.argv[1], encoding="utf-8") as response:
-    json.load(response, parse_constant=reject_constant)
-PYTHON
+        jq -eRs '
+            # jq accepts non-JSON tokens such as NaN. Check unquoted tokens
+            # before parsing exactly one JSON object.
+            (gsub("\"([^\"\\\\]|\\\\.)*\""; "\"\"") |
+                [scan("[A-Za-z0-9.+-]+")] | all(test(
+                    "^(true|false|null|-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?)\\z"
+                ))) and (fromjson | type == "object")
+        ' "$scratch/response.json" >/dev/null 2>&1
 }
 
 check_probe() {
