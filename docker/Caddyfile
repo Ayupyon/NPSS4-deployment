@@ -1,5 +1,9 @@
 {
 	auto_https off
+	servers :{$CADDY_PORT:8080} {
+		trusted_proxies static private_ranges
+		trusted_proxies_strict
+	}
 	servers :{$CADDY_TUNNEL_PORT:8081} {
 		trusted_proxies static private_ranges
 		trusted_proxies_strict

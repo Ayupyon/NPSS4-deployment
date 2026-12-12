@@ -31,6 +31,8 @@
 
 Caddy 在 [`docker/Caddyfile`](docker/Caddyfile) 中开放两个内部监听端口，并配置静态资源访问限制：
 
+两个入口均信任内网代理的转发头，兼容宿主机运行的 Cloudflare Tunnel 与 Compose 内置隧道。游戏服启动脚本与 Admin API 一样，仅信任回环和私有 IPv4 网段的转发头，确保 HTTPS 公网请求生成 HTTPS 下载地址。修改此配置后重启 `npps4` 并重载 Caddy。
+
 - `CADDY_PORT`（默认 `8080`，映射至 `CADDY_BIND_HOST:CADDY_HOST_PORT`）：负责宿主机直连入口。
 - `CADDY_TUNNEL_PORT`（默认 `8081`）：Docker 内网专用的隧道监听端口，配置了 `trusted_proxies static private_ranges` 与 `trusted_proxies_strict`，以便 `admin-api` 准确解析隧道转发的访客 IP。
 - `/__caddy_health`：仅对容器回环地址（`127.0.0.1` / `::1`）返回 `200 ok`，其余来源一律返回 `404`。

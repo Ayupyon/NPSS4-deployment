@@ -2,6 +2,7 @@
 set -euo pipefail
 
 graceful_timeout=${GRACEFUL_STOP_TIMEOUT:-15}
+trusted_forwarders=127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
 token_file=/runtime/restart.token
 server_pid=
 shutdown_signal=
@@ -43,7 +44,7 @@ stop_server() {
 cd /app
 while [[ -z $shutdown_signal ]]; do
     token=$(read_token)
-    env --default-signal=INT setsid /opt/venv/bin/python /app/main.py \
+    env --default-signal=INT FORWARDED_ALLOW_IPS="$trusted_forwarders" setsid /opt/venv/bin/python /app/main.py \
         -H 0.0.0.0 -p "${NPPS4_PORT:-51376}" -w "${NPPS4_WORKER:-1}" &
     server_pid=$!
 
