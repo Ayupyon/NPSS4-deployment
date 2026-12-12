@@ -11,6 +11,9 @@ Usage: npps4-ctl.ps1 start [-UseTemporaryUrl|--use-temporary-url]
        npps4-ctl.ps1 status
        npps4-ctl.ps1 url
        npps4-ctl.ps1 logs [npps4|admin-api|config-watcher|image-updater|web-watcher|caddy|tunnel] [-Follow|-f|--follow]
+
+Start and restart always pull service images and build with updated base images.
+-Build/--build is accepted for compatibility; building is already enabled by default.
 '@
 }
 
@@ -18,6 +21,14 @@ function Invoke-Compose {
     & docker compose @args
     if ($LASTEXITCODE -ne 0) {
         throw "Docker Compose exited with code $LASTEXITCODE."
+    }
+}
+
+function Invoke-ActiveCompose {
+    if ($temporaryUrl) {
+        Invoke-Compose --profile temp-tunnel @args
+    } else {
+        Invoke-Compose @args
     }
 }
 
@@ -118,31 +129,42 @@ function Stop-Stack {
     Clear-TunnelUrl
 }
 
-function Start-Stack {
+function Prepare-Images {
+    '[npps4-ctl] Pulling service images...'
+    Invoke-ActiveCompose pull --policy always --ignore-buildable
+    '[npps4-ctl] Building auxiliary images with updated base images...'
+    Invoke-ActiveCompose build --pull
+    if (Test-Path -LiteralPath 'config/config.toml' -PathType Leaf) {
+        '[npps4-ctl] Validating the candidate server image...'
+        Invoke-ActiveCompose run --rm --no-deps --pull never -T image-updater --validate-startup
+    }
+}
+
+function Start-Stack([bool]$RestartRequested = $false) {
     Assert-EnvFile
-    Invoke-Compose config --quiet
+    Invoke-ActiveCompose config --quiet
+    if ($temporaryUrl) {
+        $timeout = Get-TunnelReadyTimeout
+    }
     foreach ($directory in 'data', 'keys', 'config', 'runtime') {
         [void][IO.Directory]::CreateDirectory((Join-Path $PSScriptRoot $directory))
     }
+    Prepare-Images
 
-    $composeArguments = @()
+    if ($RestartRequested) {
+        Stop-Stack
+    }
     if ($temporaryUrl) {
-        $timeout = Get-TunnelReadyTimeout
         $previousContainer = Invoke-Compose --profile temp-tunnel ps --status running --quiet tunnel
         if (-not $previousContainer) {
             Clear-TunnelUrl
         }
-        $composeArguments += @('--profile', 'temp-tunnel')
     } else {
         Invoke-Compose --profile temp-tunnel stop tunnel
         Clear-TunnelUrl
     }
 
-    $composeArguments += @('up', '-d', '--pull', 'missing')
-    if ($buildImage) {
-        $composeArguments += '--build'
-    }
-    Invoke-Compose @composeArguments
+    Invoke-ActiveCompose up -d --no-build --pull never
     if ($temporaryUrl) {
         $currentContainer = Invoke-Compose --profile temp-tunnel ps --all --quiet tunnel
         if (-not $currentContainer) {
@@ -169,7 +191,6 @@ if ($command -cnotin @('start', 'stop', 'restart', 'status', 'url', 'logs')) {
 
 # Parse raw arguments so PowerShell and POSIX spellings use the same rules.
 $temporaryUrl = $false
-$buildImage = $false
 $followLogs = $false
 $service = $null
 $overrides = @{}
@@ -178,7 +199,7 @@ try {
         $argument = $args[$index]
         switch -Regex ("$command/$argument") {
             '^(start|restart)/(-UseTemporaryUrl|--use-temporary-url)$' { $temporaryUrl = $true }
-            '^start/(-Build|--build)$' { $buildImage = $true }
+            '^start/(-Build|--build)$' { } # Compatibility flag: every start now builds images.
             '^start/(-ConfigUrl|--config-url)$' {
                 $index++
                 if ($index -ge $args.Count -or -not $args[$index] -or $args[$index] -like '-*') {
@@ -223,11 +244,7 @@ try {
     switch ($command) {
         'start' { Start-Stack }
         'stop' { Stop-Stack }
-        'restart' {
-            Assert-EnvFile
-            Stop-Stack
-            Start-Stack
-        }
+        'restart' { Start-Stack -RestartRequested $true }
         'status' {
             Invoke-Compose --profile temp-tunnel ps -a
             Show-StatusFile 'Server image revision' 'runtime/server-image-revision.txt'

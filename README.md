@@ -100,7 +100,18 @@ Copy-Item .env.example .env
 .\npps4-ctl.ps1 start
 ```
 
-首次启动会执行 `docker compose up -d --pull missing` 拉取缺失的上游镜像，并构建本地辅助镜像（`image-updater`、`web-watcher`，以及启用隧道时的 `tunnel`）。修改辅助镜像的 `Dockerfile.*` 或入口脚本后，传入 `--build`（PowerShell 亦支持 `-Build`）可触发重新构建。
+每次 `start` 和 `restart` 都会按顺序完成以下步骤，任一步失败即中止：
+
+1. 执行 `docker compose pull --policy always --ignore-buildable`，检查并拉取 `SERVER_IMAGE` 与 Caddy 当前配置标签的最新镜像。
+2. 执行 `docker compose build --pull`，更新基础镜像并构建 `image-updater`、`web-watcher`、`assets-watcher`；启用临时隧道时还会构建 `tunnel`。构建保留缓存，基础镜像与本地文件均未变化时复用已有层。
+3. 若已有 `config/config.toml`，通过新构建的 `image-updater` 执行一次性 `--validate-startup` 校验：获取配置锁，使用候选服务端镜像的确切 ID 在 `--network none` 隔离容器中校验当前配置与 RSA 私钥，并确认镜像标签在校验期间未变化。首次部署尚无本地配置时，由 `config-watcher` 在启动后下载并校验远端配置。
+4. 执行 `docker compose up -d --no-build --pull never`，使用准备好的镜像启动服务；镜像或配置变化的现有容器会被重建。
+
+准备镜像与校验配置期间，控制脚本不会停止现有服务或清除临时隧道 URL；`restart` 会在准备成功后才停止并重新启动部署栈。运行中的 `image-updater` 仍按原有周期独立检查服务端更新。
+
+`--use-temporary-url`（PowerShell 亦支持 `-UseTemporaryUrl`）会在上述各阶段统一启用 `temp-tunnel` profile。`--build` / `-Build` 继续作为兼容参数接受，默认流程已包含构建。
+
+“最新”指当前配置标签的最新镜像：`alpine:3.21`、`caddy:2-alpine` 等标签仅跟踪各自版本范围；`Dockerfile.tunnel` 中固定的 `CLOUDFLARED_VERSION` 需另行修改才会升级版本号。固定 digest 的镜像保持该 digest 对应的版本。
 
 默认可通过以下本地地址访问各入口：
 

@@ -17,6 +17,8 @@ Usage: npps4-ctl.sh [--no-sudo] <command> [options]
   logs [npps4|admin-api|config-watcher|image-updater|web-watcher|caddy|tunnel] [-f|--follow]
 
 Docker commands use sudo by default. Pass --no-sudo before or after the command to disable it.
+Start and restart always pull service images and build with updated base images.
+--build is accepted for compatibility; building is already enabled by default.
 USAGE
 }
 
@@ -43,6 +45,14 @@ docker_cli() {
 
 compose() {
     docker_cli compose "$@"
+}
+
+active_compose() {
+    if [[ $temporary_url == true ]]; then
+        compose --profile temp-tunnel "$@"
+    else
+        compose "$@"
+    fi
 }
 
 require_compose() {
@@ -116,29 +126,42 @@ stop_stack() {
     rm -f -- "$url_file"
 }
 
-start_stack() {
-    local timeout previous_container current_container expected_container=''
-    local -a compose_arguments=(up -d --pull missing)
-    require_env
-    compose config --quiet
-    mkdir -p data keys config runtime
-
-    if [[ $build == true ]]; then
-        compose_arguments+=(--build)
+prepare_images() {
+    printf '[npps4-ctl] Pulling service images...\n'
+    active_compose pull --policy always --ignore-buildable
+    printf '[npps4-ctl] Building auxiliary images with updated base images...\n'
+    active_compose build --pull
+    if [[ -f config/config.toml ]]; then
+        printf '[npps4-ctl] Validating the candidate server image...\n'
+        active_compose run --rm --no-deps --pull never -T image-updater --validate-startup
     fi
+}
+
+start_stack() {
+    local restart_requested=${1:-false}
+    local timeout previous_container current_container expected_container=''
+    require_env
+    active_compose config --quiet
     if [[ $temporary_url == true ]]; then
         timeout=$(tunnel_ready_timeout) || return 1
+    fi
+    mkdir -p data keys config runtime
+    prepare_images
+
+    if [[ $restart_requested == true ]]; then
+        stop_stack
+    fi
+    if [[ $temporary_url == true ]]; then
         previous_container=$(compose --profile temp-tunnel ps --status running --quiet tunnel) || return 1
         if [[ -z $previous_container ]]; then
             rm -f -- "$url_file"
         fi
-        compose_arguments=(--profile temp-tunnel "${compose_arguments[@]}")
     else
         compose --profile temp-tunnel stop tunnel
         rm -f -- "$url_file"
     fi
 
-    compose "${compose_arguments[@]}"
+    active_compose up -d --no-build --pull never
     if [[ $temporary_url == true ]]; then
         current_container=$(compose --profile temp-tunnel ps --all --quiet tunnel) || return 1
         [[ -n $current_container ]] || die 'The tunnel container is missing. Run npps4-ctl.sh logs tunnel.'
@@ -163,14 +186,13 @@ case $command in
 esac
 
 temporary_url=false
-build=false
 follow=false
 service=
 while (( $# > 0 )); do
     case "$command:$1" in
         *:--no-sudo) use_sudo=false ;;
         start:--use-temporary-url|restart:--use-temporary-url) temporary_url=true ;;
-        start:--build) build=true ;;
+        start:--build) : ;; # Compatibility flag: every start now builds images.
         start:--config-url)
             [[ $# -ge 2 && -n $2 && $2 != -* ]] || usage_error "$1 requires a value."
             export CONFIG_URL="$2"
@@ -195,11 +217,7 @@ require_compose
 case $command in
     start) start_stack ;;
     stop) stop_stack ;;
-    restart)
-        require_env
-        stop_stack
-        start_stack
-        ;;
+    restart) start_stack true ;;
     status)
         compose --profile temp-tunnel ps -a
         show_status 'Server image revision' runtime/server-image-revision.txt

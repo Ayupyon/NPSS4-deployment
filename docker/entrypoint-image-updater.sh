@@ -110,6 +110,21 @@ validate_candidate() {
         >/dev/null 2>&1
 }
 
+validate_startup() (
+    exec 9>>"$runtime/.config-watcher.lock"
+    flock -w 10 9 || { log 'Config watcher lock is busy'; return 1; }
+    image_id=$(docker image inspect --format '{{.Id}}' "$SERVER_IMAGE") || return 1
+    if ! validate_candidate; then
+        log 'Candidate image could not validate the active config and server key'
+        return 1
+    fi
+    if [[ $(docker image inspect --format '{{.Id}}' "$SERVER_IMAGE") != "$image_id" ]]; then
+        log 'Server image tag changed during validation; run start again'
+        return 1
+    fi
+    log 'Candidate server image validated against the active config and server key.'
+)
+
 record_revision() {
     local record="${revision:-unknown}" file=$runtime/server-image-revision.txt
     if [[ -n $digest ]]; then
@@ -188,6 +203,10 @@ poll_image() {
 }
 
 discover_project
+if [[ ${1:-} == --validate-startup ]]; then
+    validate_startup
+    exit
+fi
 trap 'exit 0' TERM INT
 while :; do
     poll_image
