@@ -177,6 +177,7 @@ services:
       - web_dist:/srv/web-dist:ro
       - game_assets:/srv/game-assets:ro
     ports:
+      - "127.0.0.1:8090:8080"
       - "${CADDY_BIND_HOST:-127.0.0.1}:${CADDY_HOST_PORT:-8080}:${CADDY_PORT:-8080}"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO /dev/null http://127.0.0.1:$$CADDY_PORT/__caddy_health"]
