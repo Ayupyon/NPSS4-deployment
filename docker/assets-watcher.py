@@ -1,5 +1,6 @@
 """Install verified static resource releases and notify the server."""
 
+import contextlib
 import errno
 import fcntl
 import hashlib
@@ -8,12 +9,14 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import tempfile
 import time
 import urllib.parse
 import zipfile
+import zlib
 from collections.abc import Callable
 from pathlib import Path
 
@@ -53,6 +56,7 @@ def parse_manifest(path: Path) -> dict:
             or not module["bundle"].endswith(".zip")
             or not isinstance(module.get("sha256"), str)
             or not _SHA256.fullmatch(module["sha256"])
+            or ("size" in module and (type(module["size"]) is not int or module["size"] < 0))
             or ("url" in module and not isinstance(module["url"], str))
         ):
             raise InvalidRelease("Invalid module in release manifest")
@@ -164,6 +168,313 @@ def extract_bundle(bundle: Path, destination: Path) -> None:
                     shutil.copyfileobj(source, target)
 
 
+# The table set and column order are fixed by the 59.4 items/global/schema.sql.
+ITEM_TABLE_COLUMNS = {
+    "award_m": (
+        "award_id",
+        "name",
+        "name_en",
+        "description",
+        "description_en",
+        "img_asset",
+        "img_asset_en",
+        "sort",
+        "di_asset_display_flag",
+        "release_tag",
+        "_encryption_release_id",
+    ),
+    "background_flash_m": (
+        "background_flash_param_id",
+        "flash_asset",
+        "movie_name",
+        "start_frame",
+        "release_tag",
+        "_encryption_release_id",
+    ),
+    "background_m": (
+        "background_id",
+        "name",
+        "name_en",
+        "description",
+        "description_en",
+        "img_asset",
+        "thumbnail_asset",
+        "sort",
+        "background_shader_param_id",
+        "background_flash_param_id",
+        "release_tag",
+        "_encryption_release_id",
+    ),
+    "background_shader_param_m": (
+        "background_shader_param_id",
+        "type_id",
+        "params",
+        "release_tag",
+        "_encryption_release_id",
+    ),
+    "buff_item_m": ("item_id", "buff_type", "buff_logic", "buff_amount", "limit_logic", "limit_amount", "event_id"),
+    "buff_item_use_limit_time_m": ("buff_item_use_limit_time_id", "start_time", "end_time"),
+    "change_delegate_item_amount_m": ("unit_rarity", "item_rarity", "amount", "cost_game_coin_amount"),
+    "change_delegate_item_m": ("item_id", "unit_type_id", "rarity"),
+    "item_exchange_m": ("item_id", "next_item_id", "amount", "game_coin_amount"),
+    "item_expire_m": ("add_type", "item_id", "expire_date"),
+    "kg_item_m": (
+        "item_id",
+        "item_tab_id",
+        "name",
+        "name_en",
+        "item_category_id",
+        "item_sub_category_id",
+        "effect_value",
+        "image_asset",
+        "image_asset_en",
+        "icon_image_asset",
+        "icon_image_asset_en",
+        "description",
+        "description_en",
+        "rank",
+        "enhancement_exp_id",
+        "enhancement_pattern_id",
+        "merchandise_group_id",
+        "merchandise_flag",
+        "release_tag",
+        "_encryption_release_id",
+    ),
+    "live_notes_icon_asset_m": (
+        "live_notes_icon_id",
+        "tap_type",
+        "attribute_id",
+        "icon_asset",
+        "release_tag",
+        "_encryption_release_id",
+    ),
+    "live_notes_icon_m": ("live_notes_icon_id", "name", "name_en", "sort", "release_tag", "_encryption_release_id"),
+    "live_se_group_m": ("live_se_id", "live_se_asset_type", "se_asset", "release_tag", "_encryption_release_id"),
+    "live_se_m": ("live_se_id", "name", "name_en", "description", "description_en", "sort"),
+    "lottery_ticket_item_m": ("item_id", "lottery_ticket_id"),
+    "memories_m": (
+        "memories_id",
+        "img_asset",
+        "background_shader_param_id",
+        "background_flash_param_id",
+        "release_tag",
+        "_encryption_release_id",
+    ),
+    "recovery_item_m": (
+        "recovery_item_id",
+        "name",
+        "name_en",
+        "recovery_type",
+        "recovery_value",
+        "small_asset",
+        "small_asset_en",
+        "middle_asset",
+        "middle_asset_en",
+        "large_asset",
+        "large_asset_en",
+        "description",
+        "description_en",
+        "release_tag",
+        "_encryption_release_id",
+    ),
+    "unit_enhance_item_m": ("item_id", "unit_id", "rarity", "enhance_type", "enhance_amount"),
+    "unit_reinforce_item_m": ("item_id", "reinforce_type", "addition_value", "event_id"),
+    "unit_reinforce_item_target_unit_m": ("item_id", "unit_id"),
+    "user_rank_up_item_m": ("item_id", "use_limit_rank", "use_limit_rank_min"),
+}
+
+
+def _item_file(directory: Path, relative: str) -> Path:
+    """Resolve a required bundle file without traversal or symlinks."""
+    if (
+        not isinstance(relative, str)
+        or not relative
+        or any(part in ("", ".", "..") for part in relative.split("/"))
+        or any(ord(character) < 32 or ord(character) == 127 or character in "\\:" for character in relative)
+    ):
+        raise ValueError("Unsafe item bundle path")
+    path = directory
+    if path.is_symlink():
+        raise ValueError("Unsafe item bundle directory")
+    for part in relative.split("/"):
+        path = path / part
+        if path.is_symlink():
+            raise ValueError("Unsafe item bundle symlink")
+    if not path.is_file():
+        raise ValueError("Missing required item artifact: " + relative)
+    return path
+
+
+def _validate_item_documents(connection: sqlite3.Connection, documents: dict) -> set[str]:
+    """Match metadata counts, identities and rows to both master tables."""
+    overrides: set[str] = set()
+    for kind, table, key in (("general", "kg_item_m", "item_id"), ("recovery", "recovery_item_m", "recovery_item_id")):
+        cursor = connection.execute(f'SELECT * FROM "{table}"')
+        columns = [column[0] for column in cursor.description]
+        rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
+        identities = {row[key] for row in rows}
+        if (
+            not rows
+            or len(identities) != len(rows)
+            or any(type(identity) is not int or identity <= 0 for identity in identities)
+        ):
+            raise ValueError("Empty or invalid item master identities: " + kind)
+        declared = documents[kind]
+        if set(declared) != {str(identity) for identity in identities}:
+            raise ValueError("Item catalog counts or identities differ from database: " + kind)
+        for row in rows:
+            document = declared[str(row[key])]
+            if (
+                not isinstance(document, dict)
+                or document.get("item") != row
+                or document.get("origin") not in ("official", "custom")
+                or type(document.get("archived")) is not bool
+                or not isinstance(document.get("asset_overrides"), dict)
+            ):
+                raise ValueError("Item metadata row differs from database")
+            if (
+                kind == "general"
+                and row[key] in (2, 3, 4)
+                and (row["item_category_id"] != row[key] or document["origin"] != "official" or document["archived"])
+            ):
+                raise ValueError("Invalid protected currency metadata or category")
+            for virtual, filename in document["asset_overrides"].items():
+                icons = {
+                    value.removeprefix("external/")
+                    for field, value in row.items()
+                    if field.endswith(("_asset", "_asset_en")) and isinstance(value, str)
+                }
+                if virtual not in icons or not isinstance(filename, str) or not filename.endswith(".png"):
+                    raise ValueError("Invalid item metadata asset override")
+                overrides.add(virtual)
+        if kind == "general" and not {2, 3, 4} <= identities:
+            raise ValueError("Item catalog is missing protected currencies")
+    return overrides
+
+
+def _validate_item_database(database: Path, documents: dict) -> set[str]:
+    """Check the complete 59.4 schema and its metadata-backed master rows."""
+    with contextlib.closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        if connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise ValueError("Item database integrity check failed")
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if tables != set(ITEM_TABLE_COLUMNS):
+            raise ValueError("Item database must contain the complete 22-table schema")
+        for table, expected in ITEM_TABLE_COLUMNS.items():
+            columns = tuple(row[1] for row in connection.execute(f'PRAGMA table_info("{table}")'))
+            if columns != expected:
+                raise ValueError("Incomplete item table columns: " + table)
+        return _validate_item_documents(connection, documents)
+
+
+def _verify_item_zip(package: Path, expected: dict[str, dict]) -> None:
+    """Verify exact member identities, lengths, CRCs and payload hashes."""
+    with zipfile.ZipFile(package) as archive:
+        members = archive.infolist()
+        if len(members) != len(expected) or {member.filename for member in members} != set(expected):
+            raise ValueError("Item client package members differ from manifest")
+        for member in members:
+            record = expected[member.filename]
+            if member.is_dir() or member.file_size != record["size"]:
+                raise ValueError("Invalid item client package member size")
+            with archive.open(member) as payload:
+                checksum = hashlib.sha256()
+                while content := payload.read(64 * 1024):
+                    checksum.update(content)
+                if checksum.hexdigest() != record["sha256"]:
+                    raise ValueError("Item client package payload differs from manifest")
+
+
+def _validate_item_assets(directory: Path, declared: set[str]) -> None:
+    """Require valid blobs and a matching icon update ZIP for every override."""
+    value = json.loads(_item_file(directory, "assets_manifest.json").read_bytes())
+    if not isinstance(value, dict) or set(value) != {"assets"} or not isinstance(value["assets"], dict):
+        raise ValueError("Invalid item assets manifest")
+    assets = value["assets"]
+    if set(assets) != declared:
+        raise ValueError("Item asset manifest differs from metadata overrides")
+    for virtual, record in assets.items():
+        if (
+            not isinstance(virtual, str)
+            or not virtual.startswith(("assets/", "en/assets/"))
+            or not virtual.endswith(".png")
+            or not isinstance(record, dict)
+            or set(record) != {"path", "size", "md5", "sha256"}
+            or type(record["size"]) is not int
+            or record["size"] <= 0
+            or not isinstance(record["path"], str)
+            or not record["path"].startswith("assets/")
+            or not record["path"].endswith(".png")
+            or not isinstance(record["sha256"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", record["sha256"]) is None
+            or not isinstance(record["md5"], str)
+            or re.fullmatch(r"[0-9a-f]{32}", record["md5"]) is None
+        ):
+            raise ValueError("Invalid item asset manifest record")
+        # Validate the virtual ZIP path with the same portable-path rules.
+        if any(part in ("", ".", "..") for part in virtual.split("/")) or any(
+            ord(character) < 32 or ord(character) == 127 or character in "\\:" for character in virtual
+        ):
+            raise ValueError("Unsafe item virtual path")
+        path = _item_file(directory, record["path"])
+        if path.stat().st_size != record["size"]:
+            raise ValueError("Item asset blob size differs from manifest")
+        with path.open("rb") as stream:
+            if stream.read(8) != b"\x89PNG\r\n\x1a\n":
+                raise ValueError("Item asset blob is not PNG")
+            stream.seek(0)
+            sha256, md5 = hashlib.sha256(), hashlib.md5()
+            while content := stream.read(64 * 1024):
+                sha256.update(content)
+                md5.update(content)
+        if sha256.hexdigest() != record["sha256"] or md5.hexdigest() != record["md5"]:
+            raise ValueError("Item asset blob checksum differs from manifest")
+    if assets:
+        canonical = (json.dumps(assets, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode()
+        digest = hashlib.sha256(canonical).hexdigest()[:8]
+        package = _item_file(directory, f"client/update/item_assets_{digest}.zip")
+        _verify_item_zip(package, assets)
+
+
+def _validate_item_files(database: Path, metadata: Path, package: Path, digest: str) -> None:
+    """Verify item metadata, SQLite integrity and the matching client payload."""
+    value = json.loads(metadata.read_bytes())
+    if (
+        not isinstance(value, dict)
+        or type(value.get("schema_version")) is not int
+        or value["schema_version"] != 1
+        or value.get("base_client_version") != "59.4"
+        or not isinstance(value.get("revision"), str)
+        or not isinstance(value.get("built_at"), str)
+        or not isinstance(value.get("documents"), dict)
+        or set(value["documents"]) != {"general", "recovery"}
+        or any(not isinstance(value["documents"].get(kind), dict) for kind in ("general", "recovery"))
+    ):
+        raise ValueError("Invalid item catalog metadata")
+    directory = database.parent
+    declared = _validate_item_database(database, value["documents"])
+    _verify_item_zip(package, {"db/item/item.db_": {"size": database.stat().st_size, "sha256": digest}})
+    _validate_item_assets(directory, declared)
+
+
+def validate_item_bundle(directory: Path) -> None:
+    """Fail before publication if a required item artifact is invalid."""
+    try:
+        database = directory / "item.db_"
+        metadata = directory / "catalog_meta.json"
+        with database.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        package = directory / "client" / "update" / f"item_db_{digest[:8]}.zip"
+        for path in (database, metadata, package):
+            if not path.is_file() or any(
+                part.is_symlink() for part in (path, *path.parents) if part.is_relative_to(directory)
+            ):
+                raise ValueError("Missing or unsafe required item artifact")
+        _validate_item_files(database, metadata, package, digest)
+    except (OSError, RuntimeError, ValueError, sqlite3.Error, zipfile.BadZipFile, zlib.error) as error:
+        raise InvalidRelease("Invalid items bundle: " + str(error)) from error
+
+
 def release_link(link: Path, releases: Path) -> Path | None:
     if not link.is_symlink():
         return None
@@ -209,6 +520,14 @@ def prepare_module(
     manifest_url: str,
     fetch_release: Callable[[str, Path], None],
 ) -> None:
+    previous = installed_modules.get(name, {})
+    if (
+        previous.get("sha256") == module["sha256"]
+        and "size" in previous
+        and "size" in module
+        and previous["size"] != module["size"]
+    ):
+        raise InvalidRelease(f"Size mismatch for {name}")
     if (
         active is not None
         and installed_modules.get(name, {}).get("sha256") == module["sha256"]
@@ -221,6 +540,8 @@ def prepare_module(
     url = urllib.parse.urljoin(manifest_url, module.get("url") or module["bundle"])
     bundle = scratch / "module.zip"
     fetch_release(url, bundle)
+    if "size" in module and bundle.stat().st_size != module["size"]:
+        raise InvalidRelease(f"Size mismatch for {name}")
     with bundle.open("rb") as source:
         if hashlib.file_digest(source, "sha256").hexdigest() != module["sha256"]:
             raise InvalidRelease(f"SHA-256 mismatch for {name}")
@@ -297,6 +618,8 @@ def poll(root: Path, manifest_url: str, token: str, restart_token: Path) -> None
         if release == previous:
             if parse_manifest(release / "manifest.json") != manifest:
                 raise InvalidRelease("Release revision conflicts with retained history")
+            if "items" in manifest["modules"]:
+                validate_item_bundle(release / "items")
             # Keep the retained tree accessible during rollback.
             previous = release_link(active / ".previous-2", releases) if active else None
             link_history(release, active, previous)
@@ -314,6 +637,8 @@ def poll(root: Path, manifest_url: str, token: str, restart_token: Path) -> None
                     manifest_url,
                     fetch_release,
                 )
+            if "items" in manifest["modules"]:
+                validate_item_bundle(stage / "items")
             shutil.copyfile(manifest_file, stage / "manifest.json")
             if release.exists() or release.is_symlink():
                 remove_release(release)
