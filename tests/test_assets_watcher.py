@@ -1,15 +1,21 @@
 import errno
+import base64
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import pathlib
 import re
+import sqlite3
 import stat
 import subprocess
 import tempfile
 import unittest
 import unittest.mock
 import zipfile
+
+import item_bundle_fixtures
 
 DOCKER = pathlib.Path(__file__).resolve().parents[1] / "docker"
 WATCHER_SPEC = importlib.util.spec_from_file_location("assets_watcher", DOCKER / "assets-watcher.py")
@@ -229,3 +235,232 @@ class AssetsWatcherTest(unittest.TestCase):
                 unittest.mock.call(f"{browser}manifest.json", self.remote_manifest, ""),
             ],
         )
+
+
+class MultiModuleAssetsTest(AssetsWatcherTest):
+    def setUp(self) -> None:
+        super().setUp()
+        database = self.directory / "item.db_"
+        item_bundle_fixtures.create_database(database)
+        self.item_metadata = item_bundle_fixtures.metadata(database)
+        self.database_bytes = database.read_bytes()
+        self.package_name = f"client/update/item_db_{hashlib.sha256(self.database_bytes).hexdigest()[:8]}.zip"
+
+    def item_files(self, database: bytes | None = None) -> dict[str, bytes]:
+        database = self.database_bytes if database is None else database
+        package = io.BytesIO()
+        with zipfile.ZipFile(package, "w") as archive:
+            archive.writestr(zipfile.ZipInfo("db/item/item.db_"), database)
+        metadata = self.item_metadata
+        return {
+            "item.db_": database,
+            "catalog_meta.json": json.dumps(metadata).encode(),
+            "assets_manifest.json": b'{"assets": {}}',
+            f"client/update/item_db_{hashlib.sha256(database).hexdigest()[:8]}.zip": package.getvalue(),
+        }
+
+    def publish_all(self, revision: str) -> dict:
+        manifest = json.loads(self.publish(revision))
+        for name in ("previews", "items"):
+            bundle = self.directory / f"{name}-bundle.zip"
+            with zipfile.ZipFile(bundle, "w") as archive:
+                for path, content in (self.item_files() if name == "items" else {"manifest.json": b"previews"}).items():
+                    archive.writestr(zipfile.ZipInfo(path), content)
+            manifest["modules"][name] = {
+                "bundle": bundle.name,
+                "size": bundle.stat().st_size,
+                "sha256": hashlib.sha256(bundle.read_bytes()).hexdigest(),
+            }
+        self.remote_manifest.write_text(json.dumps(manifest))
+        return manifest
+
+    def fetch_all(self, url: str, destination: pathlib.Path, _token: str) -> None:
+        name = url.rsplit("/", 1)[-1]
+        source = self.remote_manifest if name == "manifest.json" else self.directory / name
+        destination.write_bytes(source.read_bytes())
+
+    def test_publishes_three_modules_and_reuses_unchanged_item_bundle(self):
+        self.publish_all("first")
+        with unittest.mock.patch.object(watcher, "fetch", side_effect=self.fetch_all):
+            self.poll()
+        self.assertEqual((self.current / "items/item.db_").read_bytes(), self.database_bytes)
+        self.assertTrue((self.current / "songs/assets/song.wav").is_file())
+        self.assertTrue((self.current / "previews/manifest.json").is_file())
+        self.assertTrue((self.current / "items" / self.package_name).is_file())
+        self.publish_all("second")
+        with unittest.mock.patch.object(watcher, "fetch", side_effect=self.fetch_all) as fetch:
+            self.poll()
+        self.assertEqual([call.args[0] for call in fetch.call_args_list], [_MANIFEST_URL])
+        self.assertEqual(self.current.resolve().name, "second")
+        self.assertEqual((self.current / ".previous-1").resolve().name, "first")
+
+    def test_invalid_last_module_preserves_entire_active_release(self):
+        self.publish_all("good")
+        with unittest.mock.patch.object(watcher, "fetch", side_effect=self.fetch_all):
+            self.poll()
+        active = self.current.resolve()
+        token = self.restart_token.read_bytes()
+        for reason in ("checksum", "unsafe_zip", "size"):
+            with self.subTest(reason=reason):
+                manifest = self.publish_all("bad-" + reason)
+                module = manifest["modules"]["items"]
+                if reason == "checksum":
+                    module["sha256"] = "f" * 64
+                elif reason == "size":
+                    module["size"] += 1
+                else:
+                    with zipfile.ZipFile(self.directory / "items-bundle.zip", "w") as archive:
+                        archive.writestr("../escape", b"bad")
+                    module["sha256"] = hashlib.sha256((self.directory / "items-bundle.zip").read_bytes()).hexdigest()
+                    module["size"] = (self.directory / "items-bundle.zip").stat().st_size
+                self.remote_manifest.write_text(json.dumps(manifest))
+                with (
+                    unittest.mock.patch.object(watcher, "fetch", side_effect=self.fetch_all),
+                    self.assertRaises(watcher.InvalidRelease),
+                ):
+                    self.poll()
+                self.assertEqual(self.current.resolve(), active)
+                self.assertEqual(self.restart_token.read_bytes(), token)
+                self.assertEqual((self.current / "items/item.db_").read_bytes(), self.database_bytes)
+                self.assertFalse((self.releases / manifest["revision"]).exists())
+
+    def test_invalid_item_contents_never_activate_even_with_valid_bundle_checksum(self):
+        self.publish_all("good")
+        with unittest.mock.patch.object(watcher, "fetch", side_effect=self.fetch_all):
+            self.poll()
+        active = self.current.resolve()
+        restart = self.restart_token.read_bytes()
+        incomplete = self.directory / "missing-table.db"
+        with contextlib.closing(sqlite3.connect(incomplete)) as database, database:
+            database.execute("CREATE TABLE kg_item_m (item_id INTEGER)")
+        for failure in (
+            "empty",
+            "truncated",
+            "corrupt",
+            "missing table",
+            "missing metadata",
+            "bad metadata",
+            "missing package",
+            "bad package",
+            "wrong payload",
+        ):
+            with self.subTest(failure=failure):
+                manifest = self.publish_all("invalid-" + failure.replace(" ", "-"))
+                if failure in ("empty", "truncated", "corrupt", "missing table"):
+                    content = {
+                        "empty": b"",
+                        "truncated": self.database_bytes[:100],
+                        "corrupt": b"invalid SQLite",
+                        "missing table": incomplete.read_bytes(),
+                    }[failure]
+                    files = self.item_files(content)
+                else:
+                    files = self.item_files()
+                    if failure == "missing metadata":
+                        del files["catalog_meta.json"]
+                    elif failure == "bad metadata":
+                        files["catalog_meta.json"] = b"invalid JSON"
+                    elif failure == "missing package":
+                        del files[self.package_name]
+                    elif failure == "bad package":
+                        files[self.package_name] = b"invalid ZIP"
+                    elif failure == "wrong payload":
+                        output = io.BytesIO()
+                        with zipfile.ZipFile(output, "w") as archive:
+                            archive.writestr("db/item/item.db_", b"x" * len(self.database_bytes))
+                        files[self.package_name] = output.getvalue()
+                bundle = self.directory / "items-bundle.zip"
+                with zipfile.ZipFile(bundle, "w") as archive:
+                    for name, content in files.items():
+                        archive.writestr(name, content)
+                manifest["modules"]["items"]["sha256"] = hashlib.sha256(bundle.read_bytes()).hexdigest()
+                manifest["modules"]["items"]["size"] = bundle.stat().st_size
+                self.remote_manifest.write_text(json.dumps(manifest))
+                with (
+                    unittest.mock.patch.object(watcher, "fetch", side_effect=self.fetch_all),
+                    self.assertRaisesRegex(watcher.InvalidRelease, "Invalid items bundle"),
+                ):
+                    self.poll()
+                self.assertEqual(self.current.resolve(), active)
+                self.assertEqual(self.restart_token.read_bytes(), restart)
+                self.assertEqual((self.current / "items/item.db_").read_bytes(), self.database_bytes)
+                self.assertFalse((self.releases / manifest["revision"]).exists())
+
+    def test_unreadable_item_archives_preserve_active_release(self):
+        self.publish_all("good")
+        original = (self.directory / "items-bundle.zip").read_bytes()
+        with unittest.mock.patch.object(watcher, "fetch", side_effect=self.fetch_all):
+            self.poll()
+        active = self.current.resolve()
+        restart = self.restart_token.read_bytes()
+        for label, content in (("empty", b""), ("truncated", original[:30]), ("corrupt", b"not ZIP")):
+            with self.subTest(label=label):
+                manifest = self.publish_all("bad-archive-" + label)
+                bundle = self.directory / "items-bundle.zip"
+                bundle.write_bytes(content)
+                manifest["modules"]["items"]["size"] = len(content)
+                manifest["modules"]["items"]["sha256"] = hashlib.sha256(content).hexdigest()
+                self.remote_manifest.write_text(json.dumps(manifest))
+                with (
+                    unittest.mock.patch.object(watcher, "fetch", side_effect=self.fetch_all),
+                    self.assertRaises(zipfile.BadZipFile),
+                ):
+                    self.poll()
+                self.assertEqual(self.current.resolve(), active)
+                self.assertEqual(self.restart_token.read_bytes(), restart)
+                self.assertEqual((self.current / "items/item.db_").read_bytes(), self.database_bytes)
+
+    def test_complete_catalog_and_asset_requirements_before_activation(self):
+        self.publish_all("good")
+        with unittest.mock.patch.object(watcher, "fetch", side_effect=self.fetch_all):
+            self.poll()
+        active = self.current.resolve()
+        restart = self.restart_token.read_bytes()
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAC0lEQVR4nGNgwAUAABoAAbw84EEAAAAASUVORK5CYII="
+        )
+        for failure in (*item_bundle_fixtures.STRUCTURAL_FAILURES, *item_bundle_fixtures.ASSET_FAILURES):
+            with self.subTest(failure=failure):
+                directory = self.directory / failure
+                item_bundle_fixtures.create_bundle(directory)
+                if failure in item_bundle_fixtures.STRUCTURAL_FAILURES:
+                    item_bundle_fixtures.break_structure(directory, failure)
+                else:
+                    item_bundle_fixtures.break_assets(directory, failure, png)
+                manifest = self.publish_all("rejected-" + failure.replace(" ", "-"))
+                bundle = self.directory / "items-bundle.zip"
+                with zipfile.ZipFile(bundle, "w") as archive:
+                    for path in sorted(directory.rglob("*")):
+                        if path.is_file():
+                            archive.write(path, path.relative_to(directory).as_posix())
+                manifest["modules"]["items"]["sha256"] = hashlib.sha256(bundle.read_bytes()).hexdigest()
+                manifest["modules"]["items"]["size"] = bundle.stat().st_size
+                self.remote_manifest.write_text(json.dumps(manifest))
+                with (
+                    unittest.mock.patch.object(watcher, "fetch", side_effect=self.fetch_all),
+                    self.assertRaises(watcher.InvalidRelease),
+                ):
+                    self.poll()
+                self.assertEqual(self.current.resolve(), active)
+                self.assertEqual(self.restart_token.read_bytes(), restart)
+
+    def test_complete_catalog_with_icon_package_activates(self):
+        directory = self.directory / "with-icons"
+        item_bundle_fixtures.create_bundle(directory)
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAC0lEQVR4nGNgwAUAABoAAbw84EEAAAAASUVORK5CYII="
+        )
+        package, filename = item_bundle_fixtures.install_asset(directory, png)
+        manifest = self.publish_all("with-icons")
+        bundle = self.directory / "items-bundle.zip"
+        with zipfile.ZipFile(bundle, "w") as archive:
+            for path in directory.rglob("*"):
+                if path.is_file():
+                    archive.write(path, path.relative_to(directory).as_posix())
+        manifest["modules"]["items"]["sha256"] = hashlib.sha256(bundle.read_bytes()).hexdigest()
+        manifest["modules"]["items"]["size"] = bundle.stat().st_size
+        self.remote_manifest.write_text(json.dumps(manifest))
+        with unittest.mock.patch.object(watcher, "fetch", side_effect=self.fetch_all):
+            self.poll()
+        self.assertEqual((self.current / "items" / filename).read_bytes(), png)
+        self.assertTrue((self.current / "items/client/update" / package.name).is_file())
