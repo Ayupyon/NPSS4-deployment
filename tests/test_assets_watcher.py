@@ -464,3 +464,33 @@ class MultiModuleAssetsTest(AssetsWatcherTest):
             self.poll()
         self.assertEqual((self.current / "items" / filename).read_bytes(), png)
         self.assertTrue((self.current / "items/client/update" / package.name).is_file())
+
+
+class EventRecoveryTest(unittest.TestCase):
+    def test_failed_initial_install_recovers_empty(self):
+        root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "current").symlink_to("releases/new")
+        with unittest.mock.patch.object(
+            watcher, "healthy", side_effect=[False, True]
+        ) as health:
+            self.assertFalse(
+                watcher.finish_update(root, "new", None, root / "restart.token")
+            )
+            health.assert_called_with("empty")
+        self.assertFalse((root / "current").is_symlink())
+        self.assertEqual(
+            json.loads((root / "event-status.json").read_bytes())["state"],
+            "rolled_back",
+        )
+
+    def test_failed_upgrade_restores_healthy_revision(self):
+        root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        old = root / "releases/old"
+        old.mkdir(parents=True)
+        (root / "current").symlink_to("releases/new")
+        with unittest.mock.patch.object(watcher, "healthy", side_effect=[False, True]):
+            self.assertFalse(
+                watcher.finish_update(root, "new", old, root / "restart.token")
+            )
+        self.assertEqual((root / "current").resolve(), old.resolve())
+        self.assertIn("assets-revision=old", (root / "restart.token").read_text())

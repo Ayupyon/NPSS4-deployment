@@ -40,6 +40,7 @@ services:
       config-watcher:
         condition: service_healthy
     environment:
+      EVENT_STOP_FILE: /runtime/event-stops.json
       NPPS4_CONFIG: /config/config.toml
       NPPS4_WORKER: "${NPPS4_WORKER:-1}"
       NPPS4_PORT: "${NPPS4_PORT:-51376}"
@@ -74,6 +75,7 @@ services:
         condition: service_started
         restart: true
     environment:
+      EVENT_STOP_FILE: /runtime/event-stops.json
       NPPS4_CONFIG: /config/config.toml
       NPPS4_CONFIG_ADMIN_API_HOST: "0.0.0.0"
       NPPS4_CONFIG_ADMIN_API_PORT: "${ADMIN_API_PORT:-51377}"
@@ -149,6 +151,7 @@ services:
     restart: unless-stopped
     environment:
       <<: *proxy-env
+      EVENT_HEALTH_URL: "http://npps4:${NPPS4_PORT:-51376}/event-health"
       STATIC_ASSETS_MANIFEST_URL: "${STATIC_ASSETS_MANIFEST_URL:-}"
       STATIC_ASSETS_POLL_INTERVAL: "${STATIC_ASSETS_POLL_INTERVAL:-60}"
       STATIC_ASSETS_TOKEN: "${STATIC_ASSETS_TOKEN:-}"

@@ -586,6 +586,90 @@ def signal_release(restart_token: Path, revision: str) -> None:
             token_file.unlink(missing_ok=True)
 
 
+def event_status(root: Path, state: str, revision: str) -> None:
+    staged = root / ".event-status.tmp"
+    staged.write_text(json.dumps(dict(state=state, revision=revision)))
+    staged.replace(root / "event-status.json")
+
+
+def validate_events(directory: Path) -> None:
+    try:
+        schedule = json.loads((directory / "schedule.json").read_bytes())
+        installed = json.loads((directory / "installed.json").read_bytes())
+        expected = {
+            f"definitions/{key}/runtime.json": item
+            for key, item in installed["entries"].items()
+            if item["state"] == "published"
+        }
+        if schedule["schema_version"] != 1 or len(expected) != len(schedule["events"]):
+            raise ValueError("inconsistent schedule")
+        for entry in schedule["events"]:
+            name = entry["path"]
+            if not re.fullmatch("definitions/[a-f0-9]{32}/runtime[.]json", name):
+                raise ValueError("unsafe event path")
+            item = expected.pop(name)
+            source = directory / name
+            data = json.loads(source.read_bytes())
+            if (
+                data["event_id"] != item["event_id"]
+                or data["instance_key"] != source.parent.name
+                or entry["event_type"] != item["kind"]
+            ):
+                raise ValueError("event identity mismatch")
+            if (
+                entry["event_type"] != "challenge_festival"
+                and data["rule_preset"] != "rules.json"
+            ):
+                raise ValueError("unsafe preset path")
+            json.loads((source.parent / "rules.json").read_bytes())
+            binding = entry["download"]
+            path = binding["zip_path"]
+            if not re.fullmatch(
+                "(event-home|score-match)/releases/[a-f0-9]{32}/package[.]zip", path
+            ):
+                raise ValueError("invalid client package path")
+            with (directory / "client" / path).open("rb") as package:
+                if (
+                    hashlib.file_digest(package, "sha256").hexdigest()
+                    != binding["zip_sha256"]
+                ):
+                    raise ValueError("invalid client package")
+    except (ValueError, TypeError, KeyError, OSError) as error:
+        raise InvalidRelease(f"Invalid event bundle: {error}") from error
+
+
+def healthy(revision: str) -> bool:
+    import urllib.request
+
+    url = os.environ["EVENT_HEALTH_URL"]
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for _ in range(30):
+        try:
+            with opener.open(url, timeout=2) as response:
+                if json.load(response).get("revision") == revision:
+                    return True
+        except (OSError, ValueError):
+            pass
+        time.sleep(2)
+    return False
+
+
+def finish_update(root, revision, active, restart_token):
+    if healthy(revision):
+        event_status(root, "active", revision)
+        return True
+    if active is not None:
+        replace_link(root / "current", Path("releases") / active.name)
+        signal_release(restart_token, active.name)
+        state = "rolled_back" if healthy(active.name) else "failed"
+    else:
+        (root / "current").unlink(missing_ok=True)
+        signal_release(restart_token, "empty")
+        state = "rolled_back" if healthy("empty") else "failed"
+    event_status(root, state, revision)
+    return False
+
+
 def poll(root: Path, manifest_url: str, token: str, restart_token: Path) -> None:
     releases = root / "releases"
     current = root / "current"
@@ -600,6 +684,19 @@ def poll(root: Path, manifest_url: str, token: str, restart_token: Path) -> None
             # A prior process may have exited after swapping current.
             if installed["revision"] == active.name:
                 signal_release(restart_token, active.name)
+                status_path = root / "event-status.json"
+                if os.environ.get("EVENT_HEALTH_URL") and status_path.is_file():
+                    status = json.loads(status_path.read_bytes())
+                    if status["state"] == "checking":
+                        if status["revision"] == active.name:
+                            finish_update(
+                                root,
+                                active.name,
+                                release_link(active / ".previous-1", releases),
+                                restart_token,
+                            )
+                            return
+                        event_status(root, "rolled_back", status["revision"])
 
     with tempfile.TemporaryDirectory(prefix=".stage-", dir=releases) as temporary:
         scratch = Path(temporary)
@@ -608,6 +705,31 @@ def poll(root: Path, manifest_url: str, token: str, restart_token: Path) -> None
         fetch_release(manifest_url, manifest_file)
         manifest = parse_manifest(manifest_file)
         revision = manifest["revision"]
+        status_path = root / "event-status.json"
+        status = json.loads(status_path.read_bytes()) if status_path.is_file() else {}
+        if status.get("revision") == revision and status["state"] in (
+            "failed",
+            "rolled_back",
+        ):
+            return
+        if (
+            installed
+            and "events" in installed["modules"]
+            and "events" not in manifest["modules"]
+        ):
+            raise InvalidRelease("Missing event module")
+        if (
+            installed
+            and "events" in manifest["modules"]
+            and installed["modules"].keys() == manifest["modules"].keys()
+            and all(
+                module.get("content_hash")
+                and module["content_hash"]
+                == installed["modules"][name].get("content_hash")
+                for name, module in manifest["modules"].items()
+            )
+        ):
+            return
         if revision == installed.get("revision"):
             return
 
@@ -621,7 +743,9 @@ def poll(root: Path, manifest_url: str, token: str, restart_token: Path) -> None
             if "items" in manifest["modules"]:
                 validate_item_bundle(release / "items")
             # Keep the retained tree accessible during rollback.
-            previous = release_link(active / ".previous-2", releases) if active else None
+            previous = (
+                release_link(active / ".previous-2", releases) if active else None
+            )
             link_history(release, active, previous)
         else:
             stage = scratch / "release"
@@ -645,8 +769,15 @@ def poll(root: Path, manifest_url: str, token: str, restart_token: Path) -> None
             link_history(stage, active, previous)
             stage.rename(release)
 
+        monitor = "events" in manifest["modules"] and os.environ.get("EVENT_HEALTH_URL")
+        if "events" in manifest["modules"]:
+            validate_events(release / "events")
+        if monitor:
+            event_status(root, "checking", revision)
         replace_link(current, Path("releases") / revision)
         signal_release(restart_token, revision)
+        if monitor and not finish_update(root, revision, active, restart_token):
+            raise InvalidRelease("Startup check failed")
         log(f"Published {revision}")
     prune_releases(releases, (release, active, previous))
 
