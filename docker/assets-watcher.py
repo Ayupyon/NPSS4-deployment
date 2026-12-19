@@ -19,10 +19,33 @@ import zipfile
 import zlib
 from collections.abc import Callable
 from pathlib import Path
+from typing import TypeGuard
 
 _PATH_TOKEN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _GITHUB_DOWNLOAD = re.compile(r"/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/releases/download/([^/]+)/([^/]+)")
+_UNIT_SCHEMA_SHA256 = "6eb3ce181cd2e98505b1b3fbe76eca188d1dfceea6daea96bb0bc65ba4b19add"
+_UNIT_CATALOG_COLUMNS = {
+    "units": (
+        "unit_id", "unit_number", "rarity", "color", "kind", "unit_type_id", "name", "title", "skill_id",
+        "leader_type", "is_custom", "unit_level_limit_id", "search_text", "card_json", "override_json", "native_json",
+    ),
+    "unit_limit_curves": ("unit_id", "unit_level_limit_id"),
+    "unit_tags": ("unit_id", "tag_id"),
+    "unit_albums": ("unit_id", "album_id"),
+    "catalog_documents": ("name", "document_json"),
+}
+_UNIT_CATALOG_INDEXES = {
+    "units_number", "units_facets", "units_person", "units_name", "unit_limit_curves_id", "unit_tags_tag", "unit_albums_album",
+}
+_UNIT_CATALOG_DOCUMENTS = {
+    "aliases", "centers", "custom-rules", "editor-rules", "en", "growth", "limitGrowth", "people",
+    "relationships", "series", "skillLevels", "tags", "zh",
+}
+_UNIT_CATALOG_CARD_COLUMNS = {
+    "unit_number": "no", "rarity": "rarity", "color": "color", "kind": "kind", "unit_type_id": "who",
+    "name": "name", "title": "title", "skill_id": "sid", "leader_type": "lead",
+}
 
 
 class InvalidRelease(ValueError):
@@ -47,6 +70,7 @@ def parse_manifest(path: Path) -> dict:
         or not isinstance(manifest.get("modules"), dict)
     ):
         raise InvalidRelease("Invalid release manifest")
+    artifact_names: set[str] = set()
     for name, module in manifest["modules"].items():
         if (
             not safe_token(name)
@@ -60,6 +84,26 @@ def parse_manifest(path: Path) -> dict:
             or ("url" in module and not isinstance(module["url"], str))
         ):
             raise InvalidRelease("Invalid module in release manifest")
+        artifacts = [module]
+        shards = module.get("shards", [])
+        if not isinstance(shards, list) or (shards and name != "previews"):
+            raise InvalidRelease("Invalid release shards")
+        for number, shard in enumerate(shards, 1):
+            if (
+                not isinstance(shard, dict)
+                or shard.get("bundle") != f"previews-shard-{number:03d}.zip"
+                or not isinstance(shard.get("sha256"), str)
+                or not _SHA256.fullmatch(shard["sha256"])
+                or type(shard.get("size")) is not int
+                or shard["size"] < 0
+                or ("url" in shard and not isinstance(shard["url"], str))
+            ):
+                raise InvalidRelease("Invalid preview shard")
+            artifacts.append(shard)
+        for artifact in artifacts:
+            if artifact["bundle"] in artifact_names:
+                raise InvalidRelease("Duplicate release artifact")
+            artifact_names.add(artifact["bundle"])
     return manifest
 
 
@@ -141,7 +185,7 @@ def release_fetcher(manifest_url: str, token: str, scratch: Path) -> Callable[[s
     return fetch_release_file
 
 
-def extract_bundle(bundle: Path, destination: Path) -> None:
+def extract_bundle(bundle: Path, destination: Path, *, merge: bool = False) -> set[str]:
     with zipfile.ZipFile(bundle) as archive:
         names = set()
         for member in archive.infolist():
@@ -157,15 +201,18 @@ def extract_bundle(bundle: Path, destination: Path) -> None:
                 raise InvalidRelease("Unsafe ZIP member")
             names.add(name)
 
-        destination.mkdir()
+        destination.mkdir(exist_ok=merge)
         for member in archive.infolist():
             path = destination.joinpath(*member.filename.split("/"))
+            if path.exists() or path.is_symlink():
+                raise InvalidRelease("Duplicate ZIP member across bundles")
             if member.is_dir():
                 path.mkdir(parents=True, exist_ok=True)
             else:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with archive.open(member) as source, path.open("xb") as target:
                     shutil.copyfileobj(source, target)
+        return names
 
 
 # The table set and column order are fixed by the 59.4 items/global/schema.sql.
@@ -284,6 +331,7 @@ ITEM_TABLE_COLUMNS = {
 }
 
 
+
 def _item_file(directory: Path, relative: str) -> Path:
     """Resolve a required bundle file without traversal or symlinks."""
     if (
@@ -385,7 +433,7 @@ def _verify_item_zip(package: Path, expected: dict[str, dict]) -> None:
                     raise ValueError("Item client package payload differs from manifest")
 
 
-def _validate_item_assets(directory: Path, declared: set[str]) -> None:
+def _validate_item_assets(directory: Path, declared: set[str], *, module: str = "item") -> None:
     """Require valid blobs and a matching icon update ZIP for every override."""
     value = json.loads(_item_file(directory, "assets_manifest.json").read_bytes())
     if not isinstance(value, dict) or set(value) != {"assets"} or not isinstance(value["assets"], dict):
@@ -409,6 +457,7 @@ def _validate_item_assets(directory: Path, declared: set[str]) -> None:
             or re.fullmatch(r"[0-9a-f]{64}", record["sha256"]) is None
             or not isinstance(record["md5"], str)
             or re.fullmatch(r"[0-9a-f]{32}", record["md5"]) is None
+            or (module == "unit" and record["path"] != f"assets/{record['sha256']}.png")
         ):
             raise ValueError("Invalid item asset manifest record")
         # Validate the virtual ZIP path with the same portable-path rules.
@@ -432,7 +481,7 @@ def _validate_item_assets(directory: Path, declared: set[str]) -> None:
     if assets:
         canonical = (json.dumps(assets, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode()
         digest = hashlib.sha256(canonical).hexdigest()[:8]
-        package = _item_file(directory, f"client/update/item_assets_{digest}.zip")
+        package = _item_file(directory, f"client/update/{module}_assets_{digest}.zip")
         _verify_item_zip(package, assets)
 
 
@@ -473,6 +522,308 @@ def validate_item_bundle(directory: Path) -> None:
         _validate_item_files(database, metadata, package, digest)
     except (OSError, RuntimeError, ValueError, sqlite3.Error, zipfile.BadZipFile, zlib.error) as error:
         raise InvalidRelease("Invalid items bundle: " + str(error)) from error
+
+
+def _read_database(path: Path) -> sqlite3.Connection:
+    """Open a required SQLite database read-only and check its integrity."""
+    connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        if connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise ValueError("SQLite integrity check failed")
+    except Exception:
+        connection.close()
+        raise
+    return connection
+
+
+def _file_record(path: Path) -> dict:
+    with path.open("rb") as stream:
+        return {"size": path.stat().st_size, "sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
+
+
+def _invalid_catalog_constant(value: str) -> None:
+    raise ValueError("Invalid JSON constant: " + value)
+
+
+def _unit_catalog_json(value: object) -> object:
+    if not isinstance(value, str):
+        raise TypeError("Invalid unit catalog JSON")
+    return json.loads(value, parse_constant=_invalid_catalog_constant)
+
+
+def _unit_catalog_records(directory: Path, metadata: dict) -> tuple[set[str], list[dict]]:
+    """Cross-check the native rows, indexed units and all limit mappings."""
+    native_path = _item_file(directory, "unit.db_")
+    catalog_path = _item_file(directory, "unit_catalog.sqlite")
+    with contextlib.closing(_read_database(native_path)) as native, contextlib.closing(
+        _read_database(catalog_path)
+    ) as catalog:
+        native.row_factory = sqlite3.Row
+        schema = [tuple(row) for row in native.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type IN ('table', 'index') ORDER BY type, name"
+        )]
+        schema_bytes = json.dumps(schema, ensure_ascii=False, separators=(",", ":")).encode()
+        if hashlib.sha256(schema_bytes).hexdigest() != _UNIT_SCHEMA_SHA256:
+            raise ValueError("Incomplete native unit schema")
+        catalog_tables = {row[0] for row in catalog.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        catalog_indexes = {row[0] for row in catalog.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        if catalog_tables != set(_UNIT_CATALOG_COLUMNS) or not _UNIT_CATALOG_INDEXES <= catalog_indexes:
+            raise ValueError("Incomplete unit catalog schema")
+        for table, columns in _UNIT_CATALOG_COLUMNS.items():
+            if tuple(row[1] for row in catalog.execute(f'PRAGMA table_info("{table}")')) != columns:
+                raise ValueError("Invalid unit catalog columns: " + table)
+        documents = {}
+        for name, value in catalog.execute("SELECT name, document_json FROM catalog_documents"):
+            if not isinstance(name, str) or not name or name in documents:
+                raise ValueError("Invalid unit catalog document name")
+            documents[name] = _unit_catalog_json(value)
+        if not _UNIT_CATALOG_DOCUMENTS <= documents.keys() or any(
+            not isinstance(documents[name], dict) for name in _UNIT_CATALOG_DOCUMENTS
+        ):
+            raise ValueError("Incomplete or invalid unit catalog documents")
+        native_rows = {row["unit_id"]: dict(row) for row in native.execute("SELECT * FROM unit_m")}
+        limit_ids = {row[0] for row in native.execute("SELECT unit_level_limit_id FROM unit_level_limit_m")}
+        patterns = {
+            identity: (count, first, last)
+            for identity, count, first, last in native.execute(
+                "SELECT unit_level_limit_id, count(DISTINCT unit_level), min(unit_level), max(unit_level) "
+                "FROM unit_level_limit_pattern_m GROUP BY unit_level_limit_id"
+            )
+        }
+        rows = catalog.execute("SELECT * FROM units").fetchall()
+        if not rows or len(rows) != len(native_rows) or set(native_rows) != {row[0] for row in rows}:
+            raise ValueError("Unit catalog identities differ from native database")
+        mapping_rows = catalog.execute("SELECT unit_id, unit_level_limit_id FROM unit_limit_curves").fetchall()
+        mappings = dict(mapping_rows)
+        declared_mappings = metadata.get("unit_level_limit_ids")
+        if (
+            len(mapping_rows) != len(mappings)
+            or not isinstance(declared_mappings, dict)
+            or declared_mappings != {str(identity): curve for identity, curve in mappings.items()}
+            or any(
+                type(curve) is not int
+                or curve <= 0
+                or curve not in limit_ids
+                or patterns.get(curve) != (401, 100, 500)
+                for curve in mappings.values()
+            )
+        ):
+            raise ValueError("Invalid unit limit curve mappings")
+        asset_paths: set[str] = set()
+        custom_cards = []
+        mapped_units = set()
+        expected_relations = {"unit_tags": set(), "unit_albums": set()}
+        for values in rows:
+            row = dict(zip(_UNIT_CATALOG_COLUMNS["units"], values, strict=True))
+            identity, is_custom, curve = row["unit_id"], row["is_custom"], row["unit_level_limit_id"]
+            if curve is not None:
+                mapped_units.add(identity)
+            card, override, stored_native = map(_unit_catalog_json, (row["card_json"], row["override_json"], row["native_json"]))
+            if (
+                type(identity) is not int
+                or type(is_custom) is not int
+                or is_custom not in (0, 1)
+                or bool(is_custom) != (identity >= 1000001)
+                or not isinstance(card, dict)
+                or type(card.get("id")) is not int
+                or card.get("id") != identity
+                or not isinstance(override, dict)
+                or stored_native != native_rows[identity]
+                or curve != mappings.get(identity)
+                or not isinstance(row["search_text"], str)
+                or any(column not in card or row[name] != card[column] for name, column in _UNIT_CATALOG_CARD_COLUMNS.items())
+            ):
+                raise ValueError("Unit catalog row differs from native database or mappings")
+            for table, field, document in (("unit_tags", "tag", "tags"), ("unit_albums", "album", "series")):
+                relations = card.get(field)
+                if not isinstance(relations, list) or any(
+                    type(value) is not int or str(value) not in documents[document] for value in relations
+                ):
+                    raise ValueError("Invalid unit catalog " + field + " references")
+                expected_relations[table].update((identity, value) for value in relations)
+            overrides = override.get("asset_overrides", {})
+            if not isinstance(overrides, dict):
+                raise TypeError("Invalid unit asset overrides")
+            asset_paths.update(overrides)
+            if is_custom:
+                art = override.get("art")
+                if not isinstance(art, dict) or set(art) not in ({"main"}, {"main", "awakened"}):
+                    raise ValueError("Invalid custom unit art")
+                asset_paths.update(f"assets/image/units/custom/{identity}/{slot}.png" for slot in art)
+                unit = native_rows[identity]
+                for rank, prefix in ((1, "normal"), (2, "rank_max")):
+                    custom_cards.append(
+                        {
+                            "unit_id": identity,
+                            "rank": rank,
+                            "card_id": unit[f"{prefix}_card_id"],
+                            "unit_navi_asset_id": unit[f"{prefix}_unit_navi_asset_id"],
+                            "asset": unit[f"{prefix}_icon_asset"],
+                        }
+                    )
+        if set(mappings) != mapped_units:
+            raise ValueError("Unit catalog has incomplete limit mappings")
+        for table, expected in expected_relations.items():
+            relations = catalog.execute(f"SELECT * FROM {table}").fetchall()
+            if len(relations) != len(set(relations)) or set(relations) != expected:
+                raise ValueError("Invalid unit catalog relationship table: " + table)
+    return asset_paths, custom_cards
+
+
+def validate_unit_bundle(directory: Path) -> None:
+    """Validate native and admin catalogs, client packages and custom artwork."""
+    try:
+        metadata = json.loads(_item_file(directory, "catalog_meta.json").read_bytes())
+        if (
+            not isinstance(metadata, dict)
+            or type(metadata.get("schema_version")) is not int
+            or metadata["schema_version"] != 1
+            or metadata.get("base_client_version") != "59.4"
+            or not isinstance(metadata.get("revision"), str)
+            or not isinstance(metadata.get("built_at"), str)
+        ):
+            raise ValueError("Invalid unit catalog metadata")
+        assets, custom_cards = _unit_catalog_records(directory, metadata)
+        _validate_item_assets(directory, assets, module="unit")
+        update = directory / "client/update"
+        packages = list(update.glob("unit_db_*.zip"))
+        if len(packages) != 1:
+            raise ValueError("Expected one unit database package")
+        package = _item_file(directory, packages[0].relative_to(directory).as_posix())
+        if package.name != f"unit_db_{_file_record(package)['sha256'][:8]}.zip":
+            raise ValueError("Unit database package checksum differs from its name")
+        expected = {"db/unit/unit.db_": _file_record(_item_file(directory, "unit.db_"))}
+        sidecar = directory / "custom_card_art.json"
+        if custom_cards:
+            sidecar = _item_file(directory, "custom_card_art.json")
+            document = json.loads(sidecar.read_bytes())
+            if (
+                not isinstance(document, dict)
+                or document.get("schema_version") != 1
+                or document.get("base_client_version") != "59.4"
+                or document.get("cards") != sorted(custom_cards, key=lambda card: (card["unit_id"], card["rank"]))
+            ):
+                raise ValueError("Custom card art does not match native units")
+            expected["db/unit/custom_card_art.json"] = _file_record(sidecar)
+        elif sidecar.exists() or sidecar.is_symlink():
+            raise ValueError("Unexpected custom card art sidecar")
+        _verify_item_zip(package, expected)
+        asset_packages = list(update.glob("unit_assets_*.zip"))
+        if len(asset_packages) != bool(assets):
+            raise ValueError("Unexpected unit asset packages")
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, sqlite3.Error, zipfile.BadZipFile, zlib.error) as error:
+        raise InvalidRelease("Invalid units bundle: " + str(error)) from error
+
+
+def _safe_relative_path(value: object) -> TypeGuard[str]:
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and all(part not in ("", ".", "..") for part in value.split("/"))
+        and not any(ord(character) < 32 or ord(character) == 127 or character in "\\:" for character in value)
+    )
+
+
+def validate_preview_bundle(directory: Path, module: dict) -> dict:
+    """Validate the merged preview index, image content and shard coverage."""
+    try:
+        configuration = json.loads(_item_file(directory, "module.json").read_bytes())
+        index = json.loads(_item_file(directory, "manifest.json").read_bytes())
+        if (
+            not isinstance(configuration, dict)
+            or configuration.get("schema_version") != 1
+            or configuration.get("module") != "previews"
+            or configuration.get("base_client_version") != "59.4"
+            or not isinstance(index, dict)
+            or type(index.get("schema_version")) is not int
+            or index["schema_version"] not in (1, 2)
+            or index.get("variant_schema_version") not in (None, 2)
+            or not isinstance(index.get("items"), dict)
+        ):
+            raise ValueError("Invalid preview index")
+        referenced: set[str] = set()
+        checked: dict[str, dict] = {}
+        for virtual, entry in index["items"].items():
+            if (
+                not _safe_relative_path(virtual)
+                or not virtual.startswith(("assets/image/", "en/assets/image/", "units/official/", "units/custom/", "events/definitions/", "frames/"))
+                or not isinstance(entry, dict)
+            ):
+                raise ValueError("Invalid preview virtual path or entry")
+            variants = entry.get("variants")
+            if variants is None:
+                if index["schema_version"] != 1 or index.get("variant_schema_version") is not None:
+                    raise ValueError("Missing preview variants")
+                variants = {"default": entry}
+            elif not isinstance(variants, dict) or set(variants) != {"thumb", "medium", "full"}:
+                raise ValueError("Invalid preview variants")
+            else:
+                full = variants["full"]
+                if not isinstance(full, dict) or any(entry.get(key) != full.get(key) for key in ("file", "sha256", "size", "content_type", "width", "height")):
+                    raise ValueError("Preview default differs from full variant")
+            for tier, image in variants.items():
+                if not isinstance(image, dict):
+                    raise TypeError("Invalid preview image")
+                filename, digest, size = image.get("file"), image.get("sha256"), image.get("size")
+                if (
+                    not _safe_relative_path(filename)
+                    or not filename.startswith("images/")
+                    or not isinstance(digest, str)
+                    or not _SHA256.fullmatch(digest)
+                    or type(size) is not int
+                    or size <= 0
+                ):
+                    raise ValueError("Invalid preview image reference")
+                if tier != "default" and (
+                    filename != f"images/{digest[:2]}/{digest}.webp"
+                    or image.get("content_type") != "image/webp"
+                    or type(image.get("width")) is not int
+                    or type(image.get("height")) is not int
+                    or min(image["width"], image["height"]) <= 0
+                    or (tier in ("thumb", "medium") and max(image["width"], image["height"]) > {"thumb": 200, "medium": 512}[tier])
+                ):
+                    raise ValueError("Invalid preview variant metadata")
+                record = {key: image.get(key) for key in ("sha256", "size", "content_type", "width", "height")}
+                if filename in checked and checked[filename] != record:
+                    raise ValueError("Conflicting preview image metadata")
+                if filename not in checked:
+                    path = _item_file(directory, filename)
+                    if _file_record(path) != {"size": size, "sha256": digest}:
+                        raise ValueError("Preview image checksum or size mismatch")
+                    with path.open("rb") as stream:
+                        header = stream.read(12)
+                    content_type = (
+                        "image/webp" if header[:4] == b"RIFF" and header[8:12] == b"WEBP"
+                        else "image/png" if header.startswith(b"\x89PNG\r\n\x1a\n")
+                        else "image/jpeg" if header.startswith(b"\xff\xd8\xff")
+                        else None
+                    )
+                    if content_type is None or content_type != image.get("content_type"):
+                        raise ValueError("Invalid preview image type")
+                    checked[filename] = record
+                referenced.add(filename)
+        shards = index.get("shards", [])
+        if not isinstance(shards, list) or len(shards) != len(module.get("shards", [])):
+            raise ValueError("Preview shards differ from release manifest")
+        shard_files: set[str] = set()
+        for shard, artifact in zip(shards, module.get("shards", []), strict=True):
+            if (
+                not isinstance(shard, dict)
+                or any(shard.get(key) != artifact.get(key) for key in ("bundle", "sha256", "size"))
+                or not isinstance(shard.get("files"), list)
+                or not all(_safe_relative_path(path) and path.startswith("images/") for path in shard["files"])
+                or shard["files"] != sorted(set(shard["files"]))
+                or shard_files.intersection(shard["files"])
+            ):
+                raise ValueError("Invalid preview shard index")
+            shard_files.update(shard["files"])
+        if shards:
+            maximum = index.get("max_shard_bytes")
+            if type(maximum) is not int or maximum <= 0 or any(shard["size"] > maximum for shard in shards) or shard_files != referenced:
+                raise ValueError("Incomplete preview shard coverage")
+        return index["items"]
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError) as error:
+        raise InvalidRelease("Invalid previews bundle: " + str(error)) from error
 
 
 def release_link(link: Path, releases: Path) -> Path | None:
@@ -531,21 +882,32 @@ def prepare_module(
     if (
         active is not None
         and installed_modules.get(name, {}).get("sha256") == module["sha256"]
+        and previous.get("shards", []) == module.get("shards", [])
         and (active / name).is_dir()
         and not (active / name).is_symlink()
     ):
         shutil.copytree(active / name, destination, copy_function=link_or_copy, symlinks=True)
         return
 
-    url = urllib.parse.urljoin(manifest_url, module.get("url") or module["bundle"])
-    bundle = scratch / "module.zip"
-    fetch_release(url, bundle)
-    if "size" in module and bundle.stat().st_size != module["size"]:
-        raise InvalidRelease(f"Size mismatch for {name}")
-    with bundle.open("rb") as source:
-        if hashlib.file_digest(source, "sha256").hexdigest() != module["sha256"]:
-            raise InvalidRelease(f"SHA-256 mismatch for {name}")
-    extract_bundle(bundle, destination)
+    for number, artifact in enumerate((module, *module.get("shards", []))):
+        url = urllib.parse.urljoin(manifest_url, artifact.get("url") or artifact["bundle"])
+        bundle = scratch / "module.zip"
+        fetch_release(url, bundle)
+        if "size" in artifact and bundle.stat().st_size != artifact["size"]:
+            raise InvalidRelease(f"Size mismatch for {artifact['bundle']}")
+        with bundle.open("rb") as source:
+            if hashlib.file_digest(source, "sha256").hexdigest() != artifact["sha256"]:
+                raise InvalidRelease(f"SHA-256 mismatch for {artifact['bundle']}")
+        members = extract_bundle(bundle, destination, merge=number > 0)
+        if number:
+            try:
+                index = json.loads((destination / "manifest.json").read_bytes())
+                shards = index["shards"]
+                indexed_files = shards[number - 1]["files"]
+            except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+                raise InvalidRelease("Invalid preview shard index") from error
+            if sorted(members) != indexed_files:
+                raise InvalidRelease("Preview shard members differ from index")
 
 
 def prune_releases(releases: Path, retained: tuple[Path | None, ...]) -> None:
@@ -588,7 +950,7 @@ def signal_release(restart_token: Path, revision: str) -> None:
 
 def event_status(root: Path, state: str, revision: str) -> None:
     staged = root / ".event-status.tmp"
-    staged.write_text(json.dumps(dict(state=state, revision=revision)))
+    staged.write_text(json.dumps({"state": state, "revision": revision}))
     staged.replace(root / "event-status.json")
 
 
@@ -596,6 +958,8 @@ def validate_events(directory: Path) -> None:
     try:
         schedule = json.loads((directory / "schedule.json").read_bytes())
         installed = json.loads((directory / "installed.json").read_bytes())
+        for filename in ("event_home.json", "event_presentation.json", "score_match_presentation.json"):
+            json.loads(_item_file(directory, filename).read_bytes())
         expected = {
             f"definitions/{key}/runtime.json": item
             for key, item in installed["entries"].items()
@@ -622,6 +986,10 @@ def validate_events(directory: Path) -> None:
             ):
                 raise ValueError("unsafe preset path")
             json.loads((source.parent / "rules.json").read_bytes())
+            for relative in ("rules.json", "assets/banner.png", "assets/background.png"):
+                artifact = _item_file(directory, f"definitions/{source.parent.name}/{relative}")
+                if _file_record(artifact)["sha256"] != item["hashes"][relative]:
+                    raise ValueError("event snapshot differs from installed revision")
             binding = entry["download"]
             path = binding["zip_path"]
             if not re.fullmatch(
@@ -638,6 +1006,172 @@ def validate_events(directory: Path) -> None:
         raise InvalidRelease(f"Invalid event bundle: {error}") from error
 
 
+def _event_catalog_references(directory: Path) -> list[dict]:
+    """Validate saved event records separately from their pinned runtime files."""
+    path = _item_file(directory, "event_catalog.sqlite")
+    installed = json.loads(_item_file(directory, "installed.json").read_bytes())["entries"]
+    events = []
+    with contextlib.closing(_read_database(path)) as database:
+        meta = dict(database.execute("SELECT key, value FROM catalog_meta"))
+        if meta.get("schema_version") != "1" or meta.get("base_client_version") != "59.4":
+            raise ValueError("Invalid event catalog metadata")
+        for template, builtin in database.execute("SELECT template_json, builtin_json FROM templates"):
+            json.loads(template)
+            if builtin is not None:
+                json.loads(builtin)
+        for value, in database.execute("SELECT preset_json FROM presets"):
+            json.loads(value)
+        for value, in database.execute("SELECT reference_json FROM reward_references"):
+            json.loads(value)
+        if database.execute("PRAGMA foreign_key_check").fetchall():
+            raise ValueError("Invalid event catalog foreign keys")
+        records = database.execute(
+            "SELECT event_id, k, asset_hashes, summary_json, state, published_event_id, "
+            "published_revision, published_saved_revision, publication_json FROM events"
+        ).fetchall()
+        details = {
+            identity: (json.loads(songs), json.loads(rewards), json.loads(rules), json.loads(preset), json.loads(event))
+            for identity, songs, rewards, rules, preset, event in database.execute(
+                "SELECT event_id, songs_json, rewards_json, rules_json, preset_json, event_json FROM event_details"
+            )
+        }
+        if not isinstance(installed, dict) or set(details) != {row[0] for row in records} or not set(installed) <= set(details):
+            raise ValueError("Event details do not match saved definitions")
+        assets: dict[str, dict] = {}
+        for identity, role, path, digest, size, width, height in database.execute(
+            "SELECT event_id, role, path, sha256, size, width, height FROM event_assets"
+        ):
+            if (
+                identity not in details
+                or role not in ("banner", "background")
+                or path != f"events/definitions/{identity}/assets/{role}.png"
+                or not isinstance(digest, str)
+                or not _SHA256.fullmatch(digest)
+                or type(size) is not int
+                or size <= 0
+                or (width, height) != (1380, 640)
+            ):
+                raise ValueError("Invalid saved event asset")
+            assets.setdefault(identity, {})[role] = {"path": path, "sha256": digest, "size": size, "width": width, "height": height}
+        for identity, kind, asset_hashes, summary_json, state, published_id, published_revision, published_saved_revision, publication_json in records:
+            summary = json.loads(summary_json)
+            songs, rewards, rules, preset, detail = details[identity]
+            publication = installed.get(identity)
+            if (
+                not isinstance(identity, str)
+                or not re.fullmatch(r"[a-f0-9]{32}", identity)
+                or type(kind) is not int
+                or kind not in range(6)
+                or not isinstance(summary, dict)
+                or summary != detail
+                or summary.get("k") != kind
+                or (publication is not None and not isinstance(publication, dict))
+                or (json.loads(publication_json) if publication_json is not None else None) != publication
+                or state != (publication.get("state") if publication else "unpublished")
+                or published_id != (publication.get("event_id") if publication else None)
+                or published_revision != (publication.get("revision") if publication else None)
+                or published_saved_revision != (publication.get("saved_revision") if publication else None)
+                or not isinstance(songs, list)
+                or not isinstance(rewards, list)
+                or not isinstance(rules, dict)
+                or (preset is not None and not isinstance(preset, dict))
+                or set(assets.get(identity, {})) != {"banner", "background"}
+                or json.loads(asset_hashes) != assets[identity]
+                or summary.get("art") != [assets[identity][role]["path"] for role in ("banner", "background")]
+            ):
+                raise ValueError("Invalid saved event record")
+            events.append({"identity": identity, "kind": kind, "summary": summary, "songs": songs, "rewards": rewards, "assets": assets[identity]})
+    return events
+
+
+def _validate_event_references(event: dict, unit_ids: set[int] | None, item_ids: set[str] | None, songs: tuple[set[int], set[int]] | None, previews: dict | None) -> None:
+    summary = event["summary"]
+    focus, additional = summary.get("focus"), summary.get("additional", {})
+    if not isinstance(focus, list) or not isinstance(additional, dict):
+        raise TypeError("Invalid event member references")
+    members = focus + list(additional.values())
+    if any(type(identity) is not int or identity <= 0 for identity in members):
+        raise ValueError("Invalid event member reference")
+    if unit_ids is not None and not set(members) <= unit_ids:
+        raise ValueError("Event references a missing unit")
+    card_refs = {f"u{identity}" for identity in members}
+    bindings = summary.get("prize_bindings", {})
+    if not isinstance(bindings, dict):
+        raise TypeError("Invalid event prize bindings")
+    references = list(bindings.values())
+    for row in event["rewards"]:
+        if not isinstance(row, list) or len(row) != 5:
+            raise ValueError("Invalid event reward")
+        references.append(row[3])
+    for reference in references:
+        if type(reference) is int:
+            continue
+        if not isinstance(reference, str):
+            raise TypeError("Invalid event reward reference")
+        if reference.startswith("u"):
+            if reference not in card_refs:
+                raise ValueError("Event reward references an unselected unit")
+        elif not re.fullmatch(r"(?:general|recovery):[1-9][0-9]*", reference) or (item_ids is not None and reference not in item_ids):
+            raise ValueError("Event reward references a missing item")
+    if songs is not None:
+        tracks, settings = songs
+        for selection in event["songs"]:
+            reference = selection
+            if event["kind"] in (1, 5):
+                if not isinstance(selection, list) or len(selection) != 2:
+                    raise ValueError("Invalid event song selection")
+                reference = selection[1]
+            if isinstance(reference, str) and re.fullmatch(r"t[1-9][0-9]*", reference):
+                valid = int(reference[1:]) in tracks
+            else:
+                valid = type(reference) is int and reference in (settings if event["kind"] in (1, 5) else tracks)
+            if not valid:
+                raise ValueError("Event references a missing song")
+    if previews is not None:
+        for asset in event["assets"].values():
+            preview = previews.get(asset["path"])
+            if not isinstance(preview, dict) or (preview.get("width"), preview.get("height")) != (asset["width"], asset["height"]):
+                raise ValueError("Event references a missing or incompatible preview")
+
+
+def validate_release(directory: Path, modules: dict) -> None:
+    """Validate all installed modules and their cross-module references."""
+    try:
+        previews = validate_preview_bundle(directory / "previews", modules["previews"]) if "previews" in modules else None
+        unit_ids = None
+        if "units" in modules:
+            units = directory / "units"
+            validate_unit_bundle(units)
+            with contextlib.closing(_read_database(units / "unit_catalog.sqlite")) as database:
+                unit_ids = {row[0] for row in database.execute("SELECT unit_id FROM units")}
+            if previews is not None:
+                assets = json.loads((units / "assets_manifest.json").read_bytes())["assets"]
+                if not set(assets) <= previews.keys():
+                    raise ValueError("Unit artwork references a missing preview")
+        item_ids = None
+        if "items" in modules:
+            items = directory / "items"
+            validate_item_bundle(items)
+            documents = json.loads((items / "catalog_meta.json").read_bytes())["documents"]
+            item_ids = {f"{kind}:{identity}" for kind, values in documents.items() for identity, document in values.items() if not document["archived"]}
+        songs = None
+        if "songs" in modules and "events" in modules:
+            with contextlib.closing(_read_database(_item_file(directory / "songs", "live.db_"))) as database:
+                songs = (
+                    {row[0] for row in database.execute("SELECT live_track_id FROM live_track_m")},
+                    {row[0] for row in database.execute("SELECT live_setting_id FROM live_setting_m")},
+                )
+        if "events" in modules:
+            event_directory = directory / "events"
+            validate_events(event_directory)
+            for event in _event_catalog_references(event_directory):
+                _validate_event_references(event, unit_ids, item_ids, songs, previews)
+    except InvalidRelease:
+        raise
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
+        raise InvalidRelease("Invalid release references: " + str(error)) from error
+
+
 def healthy(revision: str) -> bool:
     import urllib.request
 
@@ -646,7 +1180,8 @@ def healthy(revision: str) -> bool:
     for _ in range(30):
         try:
             with opener.open(url, timeout=2) as response:
-                if json.load(response).get("revision") == revision:
+                result = json.load(response)
+                if isinstance(result, dict) and result.get("revision") == revision:
                     return True
         except (OSError, ValueError):
             pass
@@ -740,8 +1275,7 @@ def poll(root: Path, manifest_url: str, token: str, restart_token: Path) -> None
         if release == previous:
             if parse_manifest(release / "manifest.json") != manifest:
                 raise InvalidRelease("Release revision conflicts with retained history")
-            if "items" in manifest["modules"]:
-                validate_item_bundle(release / "items")
+            validate_release(release, manifest["modules"])
             # Keep the retained tree accessible during rollback.
             previous = (
                 release_link(active / ".previous-2", releases) if active else None
@@ -761,17 +1295,14 @@ def poll(root: Path, manifest_url: str, token: str, restart_token: Path) -> None
                     manifest_url,
                     fetch_release,
                 )
-            if "items" in manifest["modules"]:
-                validate_item_bundle(stage / "items")
+            validate_release(stage, manifest["modules"])
             shutil.copyfile(manifest_file, stage / "manifest.json")
             if release.exists() or release.is_symlink():
                 remove_release(release)
             link_history(stage, active, previous)
             stage.rename(release)
 
-        monitor = "events" in manifest["modules"] and os.environ.get("EVENT_HEALTH_URL")
-        if "events" in manifest["modules"]:
-            validate_events(release / "events")
+        monitor = os.environ.get("EVENT_HEALTH_URL")
         if monitor:
             event_status(root, "checking", revision)
         replace_link(current, Path("releases") / revision)

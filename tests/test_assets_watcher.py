@@ -1,6 +1,6 @@
-import errno
 import base64
 import contextlib
+import errno
 import hashlib
 import importlib.util
 import io
@@ -263,8 +263,12 @@ class MultiModuleAssetsTest(AssetsWatcherTest):
         manifest = json.loads(self.publish(revision))
         for name in ("previews", "items"):
             bundle = self.directory / f"{name}-bundle.zip"
+            preview_files = {
+                "module.json": json.dumps({"schema_version": 1, "module": "previews", "base_client_version": "59.4"}).encode(),
+                "manifest.json": json.dumps({"schema_version": 1, "items": {}}).encode(),
+            }
             with zipfile.ZipFile(bundle, "w") as archive:
-                for path, content in (self.item_files() if name == "items" else {"manifest.json": b"previews"}).items():
+                for path, content in (self.item_files() if name == "items" else preview_files).items():
                     archive.writestr(zipfile.ZipInfo(path), content)
             manifest["modules"][name] = {
                 "bundle": bundle.name,
