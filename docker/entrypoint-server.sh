@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ -z ${NPPS_KEY_PASSWORD:-} ]]; then
+    unset NPPS_KEY_PASSWORD
+fi
+
 graceful_timeout=${GRACEFUL_STOP_TIMEOUT:-15}
 trusted_forwarders=127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
 token_file=/runtime/restart.token
 server_pid=
+health_pid=
 shutdown_signal=
 
 if [[ ! $graceful_timeout =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
@@ -27,6 +32,10 @@ pause() {
 stop_server() {
     local signal=$1 deadline=$(( SECONDS + graceful_timeout ))
 
+    # Withdraw readiness before stopping the process group.
+    kill "$health_pid" 2>/dev/null || :
+    wait "$health_pid" 2>/dev/null || :
+
     # Include migrations, fix scripts, and worker processes in shutdown.
     kill -s "$signal" -- "-$server_pid" 2>/dev/null ||
         kill -s "$signal" "$server_pid" 2>/dev/null || :
@@ -41,12 +50,30 @@ stop_server() {
     wait "$server_pid" || :
 }
 
+# The initializer takes the exclusive form of this lock before installing.
+# Holding it for the whole container lifetime prevents live cache replacement.
+exec 9</runtime/deployment.lock
+if ! flock -s -n 9; then
+    printf '[npps4] Release cache is being initialized.\n' >&2
+    exit 1
+fi
+if [[ -e /runtime/release-in-progress ]]; then
+    printf '[npps4] Release initialization is incomplete.\n' >&2
+    exit 1
+fi
+
 cd /app
 while [[ -z $shutdown_signal ]]; do
     token=$(read_token)
+    if [[ -z $token ]]; then
+        printf '[npps4] Restart token is missing. Run assets-init first.\n' >&2
+        exit 1
+    fi
     env --default-signal=INT FORWARDED_ALLOW_IPS="$trusted_forwarders" setsid /opt/venv/bin/python /app/main.py \
-        -H 0.0.0.0 -p "${NPPS4_PORT:-51376}" -w "${NPPS4_WORKER:-1}" &
+        -H 0.0.0.0 -p 51376 -w "${NPPS4_WORKER:-1}" &
     server_pid=$!
+    NPPS4_START_TOKEN="$token" /opt/venv/bin/python /usr/local/bin/health-gate.py &
+    health_pid=$!
 
     while [[ -z $shutdown_signal ]] && kill -0 "$server_pid" 2>/dev/null; do
         if [[ $(read_token) != "$token" ]]; then

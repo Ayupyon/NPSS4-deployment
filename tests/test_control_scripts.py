@@ -1,278 +1,193 @@
-"""Check image preparation and deployment failures without a Docker daemon."""
+"""Exercise local control commands with a recording Docker executable."""
 
 import json
 import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-MOCK_DOCKER = r"""#!/usr/bin/env python3
-import json
+DOCKER_MOCK = r"""import json
 import os
 import pathlib
 import sys
 
-arguments = sys.argv[1:]
+args = sys.argv[1:]
 log = pathlib.Path(os.environ["MOCK_DOCKER_LOG"])
-with log.open("a") as output:
-    output.write(json.dumps(arguments) + "\n")
-
-if arguments[:2] == ["image", "inspect"]:
-    inspections = sum(
-        json.loads(line)[:2] == ["image", "inspect"]
-        for line in log.read_text().splitlines()
-    )
-    print("sha256:changed" if os.environ.get("MOCK_TAG_CHANGED") and inspections > 1
-          else "sha256:candidate")
-    sys.exit(0)
-if arguments[0] == "run":
-    sys.exit(1 if os.environ.get("MOCK_FAILURE") == "isolated-validation" else 0)
-if arguments[0] != "compose":
+with log.open("a", encoding="utf-8") as output:
+    output.write(json.dumps(args) + "\n")
+if args[:2] == ["image", "inspect"]:
+    sys.exit(1 if os.environ.get("MOCK_TUNNEL_MISSING") else 0)
+if not args or args[0] != "compose":
     sys.exit(2)
-arguments = arguments[1:]
+arguments = args[1:]
 if arguments[:1] == ["--profile"]:
     arguments = arguments[2:]
 operation = arguments[0]
-failure = "validation" if operation == "run" else operation
-if failure == os.environ.get("MOCK_FAILURE"):
+failure = os.environ.get("MOCK_FAILURE", "")
+if (operation == "config" and failure == "config") or (
+    operation == "pull" and failure == "pull-" + arguments[-1]
+) or (operation == "up" and failure == "up-" + arguments[-1]
+) or (operation == "build" and failure == "build") or (
+    operation == "run" and failure == "validation" and
+    any(item in arguments for item in ("--validate-only", "--validate-config-only"))
+) or (operation == "run" and failure == "install" and arguments[-1] == "assets-init") or (
+    operation == "run" and failure == "reload" and arguments[-1] == "--reload"
+):
     sys.exit(1)
 if operation == "config" and "--environment" in arguments:
-    print("TUNNEL_READY_TIMEOUT=" + os.environ.get("MOCK_TUNNEL_TIMEOUT", "0"))
+    print("TUNNEL_READY_TIMEOUT=2")
 if operation == "ps" and "--quiet" in arguments:
-    if "--all" in arguments:
-        print("222222222222abcdef")
-    elif os.environ.get("MOCK_TUNNEL_RUNNING"):
-        print("111111111111abcdef")
-if operation == "up":
+    print("111111111111abcdef")
+if operation == "up" and arguments[-1] == "tunnel":
     runtime = pathlib.Path("runtime")
-    url = "https://new-tunnel.trycloudflare.com"
-    (runtime / "tunnel-url.txt").write_text(url + "\n")
+    url = "https://new.trycloudflare.com"
+    (runtime / "tunnel-url.txt").write_bytes((url + "\n").encode())
     (runtime / "tunnel-state.json").write_text(json.dumps({
-        "status": "ready", "url": url, "container_id": "222222222222"
-    }, indent=2) + "\n")
+        "status": "ready", "url": url, "container_id": "111111111111"
+    }, indent=2))
 """
 
 
-class BashControlScriptTest(unittest.TestCase):
-    """Exercise control commands with a recording Docker executable."""
+class ControlBehavior:
+    interpreter = ""
+    script_name = ""
+    options = ()
 
-    interpreter = "bash"
-    script_name = "npps4-ctl.sh"
-    control_options: tuple[str, ...] = ("--no-sudo",)
-
-    def setUp(self) -> None:
-        self.directory = pathlib.Path(
-            self.enterContext(tempfile.TemporaryDirectory())
-        ).resolve()
+    def setUp(self):
+        self.directory = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         shutil.copyfile(ROOT / self.script_name, self.directory / self.script_name)
         (self.directory / ".env").touch()
-        (self.directory / "config").mkdir()
         (self.directory / "runtime").mkdir()
-        self.binary_directory = self.directory / "bin"
-        self.binary_directory.mkdir()
-        docker = self.binary_directory / "docker"
-        docker.write_text(MOCK_DOCKER)
-        docker.chmod(0o755)
+        self.bin = self.directory / "bin"
+        self.bin.mkdir()
+        python_mock = self.bin / "docker_mock.py"
+        python_mock.write_text(DOCKER_MOCK, encoding="utf-8")
+        if os.name == "nt":
+            command = self.bin / "docker.cmd"
+            command.write_text(f'@"{sys.executable}" "{python_mock}" %*\r\n', encoding="utf-8")
+        else:
+            command = self.bin / "docker"
+            command.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{python_mock}" "$@"\n', encoding="utf-8")
+            command.chmod(0o755)
         self.log = self.directory / "docker.jsonl"
-        self.environment = {
-            **os.environ,
-            "PATH": f"{self.binary_directory}{os.pathsep}{os.environ['PATH']}",
-            "MOCK_DOCKER_LOG": str(self.log),
-        }
+        self.environment = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"], MOCK_DOCKER_LOG=str(self.log))
 
-    def run_control(self, *arguments: str) -> subprocess.CompletedProcess[str]:
-        """Run the copied script against the isolated deployment directory."""
+    def run_control(self, *arguments):
         return subprocess.run(
-            [
-                self.interpreter,
-                str(self.directory / self.script_name),
-                *self.control_options,
-                *arguments,
-            ],
-            env=self.environment,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
+            [self.interpreter, str(self.directory / self.script_name), *self.options, *arguments],
+            capture_output=True, text=True, env=self.environment, timeout=20, check=False,
         )
 
-    def calls(self) -> list[list[str]]:
+    def calls(self):
         if not self.log.exists():
             return []
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
-    def operations(self) -> list[str]:
-        return [call[3] if call[1] == "--profile" else call[1] for call in self.calls()]
+    def operations(self):
+        operations = []
+        for call in self.calls():
+            args = call[1:]
+            if args[:1] == ["--profile"]:
+                args = args[2:]
+            operations.append(args[0])
+        return operations
 
-    def test_start_prepares_images_before_starting_services(self) -> None:
+    def test_start_preflights_before_stopping_and_initializing(self):
         result = self.run_control("start")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(
-            self.operations(), ["version", "config", "pull", "build", "stop", "up"]
-        )
-        self.assertIn(
-            ["compose", "pull", "--policy", "always", "--ignore-buildable"],
-            self.calls(),
-        )
-        self.assertIn(["compose", "build", "--pull"], self.calls())
-        self.assertIn(
-            ["compose", "up", "-d", "--no-build", "--pull", "never"], self.calls()
-        )
+        self.assertEqual(self.operations(), ["version", "pull", "config", "run", "pull", "stop", "run", "up", "up", "up"])
+        calls = self.calls()
+        self.assertIn("--policy", calls[1])
+        self.assertEqual(calls[1][-1], "assets-init")
+        self.assertIn("--validate-only", calls[3])
+        self.assertEqual(calls[4][-1], "caddy")
+        self.assertEqual(calls[5][-3:], ["caddy", "admin-api", "npps4"])
+        self.assertEqual(calls[6][-1], "assets-init")
+        self.assertIn("--force-recreate", calls[-2])
+        for call in calls[-3:]:
+            self.assertIn("--wait", call)
+            self.assertEqual(call[call.index("--wait-timeout") + 1], "180")
 
-    def test_existing_config_is_validated_before_restart_stops_services(self) -> None:
-        (self.directory / "config/config.toml").write_text("[main]\n")
-        result = self.run_control("restart")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(
-            self.operations(),
-            ["version", "config", "pull", "build", "run", "stop", "stop", "up"],
-        )
-        self.assertIn(
-            [
-                "compose",
-                "run",
-                "--rm",
-                "--no-deps",
-                "--pull",
-                "never",
-                "-T",
-                "image-updater",
-                "--validate-startup",
-            ],
-            self.calls(),
-        )
+    def test_preflight_failure_preserves_consumers_and_tunnel(self):
+        url = self.directory / "runtime/tunnel-url.txt"
+        for command in ("start", "restart", "reload"):
+            with self.subTest(command=command):
+                self.log.write_text("")
+                url.write_text("https://old.trycloudflare.com\n")
+                self.environment["MOCK_FAILURE"] = "validation"
+                result = self.run_control(command)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("stop", self.operations())
+                self.assertNotIn("up", self.operations())
+                self.assertEqual(url.read_text().strip(), "https://old.trycloudflare.com")
 
-    def test_preparation_failure_preserves_services_and_tunnel_url(self) -> None:
-        (self.directory / "config/config.toml").write_text("[main]\n")
-        url_file = self.directory / "runtime/tunnel-url.txt"
-        for command in ("start", "restart"):
-            for failure in ("config", "pull", "build", "validation"):
-                with self.subTest(command=command, failure=failure):
-                    self.log.write_text("")
-                    url_file.write_text("https://old-tunnel.trycloudflare.com\n")
-                    self.environment["MOCK_FAILURE"] = failure
-                    result = self.run_control(command)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertNotIn("stop", self.operations())
-                    self.assertNotIn("up", self.operations())
-                    self.assertEqual(
-                        url_file.read_text(), "https://old-tunnel.trycloudflare.com\n"
-                    )
-                    failed_operation = "run" if failure == "validation" else failure
-                    self.assertEqual(self.operations()[-1], failed_operation)
+    def test_missing_image_or_tunnel_build_failure_preserves_consumers(self):
+        for failure in ("pull-assets-init", "pull-caddy", "build"):
+            with self.subTest(failure=failure):
+                self.log.write_text("")
+                self.environment["MOCK_FAILURE"] = failure
+                self.environment["MOCK_TUNNEL_MISSING"] = "1"
+                result = self.run_control("restart", "--use-temporary-url")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("stop", self.operations())
+                self.assertNotIn("up", self.operations())
 
-    def test_tunnel_profile_applies_to_all_preparation_and_start_commands(self) -> None:
-        (self.directory / "config/config.toml").write_text("[main]\n")
-        self.environment["MOCK_TUNNEL_RUNNING"] = "1"
+    def test_missing_tunnel_image_is_built_before_cutover(self):
+        self.environment["MOCK_TUNNEL_MISSING"] = "1"
         result = self.run_control("start", "--use-temporary-url")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(
-            "Temporary public URL: https://new-tunnel.trycloudflare.com", result.stdout
-        )
-        for call in self.calls()[1:]:
-            self.assertEqual(call[:3], ["compose", "--profile", "temp-tunnel"])
-        self.assertNotIn("stop", self.operations())
+        self.assertIn("Temporary public URL: https://new.trycloudflare.com", result.stdout)
+        self.assertLess(self.operations().index("build"), self.operations().index("stop"))
 
-    def test_invalid_tunnel_timeout_fails_before_preparing_or_stopping(self) -> None:
-        self.environment["MOCK_TUNNEL_TIMEOUT"] = "invalid"
+    def test_cached_tunnel_image_is_not_rebuilt(self):
+        result = self.run_control("start", "--use-temporary-url")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("build", self.operations())
+
+    def test_unready_service_fails_and_stops_consumers_before_tunnel(self):
+        url = self.directory / "runtime/tunnel-url.txt"
+        url.write_text("https://old.trycloudflare.com\n")
+        self.environment["MOCK_FAILURE"] = "up-caddy"
         result = self.run_control("restart", "--use-temporary-url")
         self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn("pull", self.operations())
-        self.assertNotIn("stop", self.operations())
+        self.assertEqual(self.operations().count("stop"), 2)
+        up_calls = [call for call in self.calls() if "up" in call]
+        self.assertEqual([call[-1] for call in up_calls], ["npps4", "admin-api", "caddy"])
+        self.assertEqual(url.read_text().strip(), "https://old.trycloudflare.com")
 
-    def test_build_flag_remains_compatible(self) -> None:
-        result = self.run_control("start", "--build")
+    def test_second_release_failure_does_not_start_consumers(self):
+        url = self.directory / "runtime/tunnel-url.txt"
+        url.write_text("https://old.trycloudflare.com\n")
+        self.environment["MOCK_FAILURE"] = "install"
+        result = self.run_control("restart")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.operations()[-2:], ["stop", "run"])
+        self.assertNotIn("up", self.operations())
+        self.assertEqual(url.read_text().strip(), "https://old.trycloudflare.com")
+
+    def test_reload_only_validates_local_config_and_requests_reload(self):
+        result = self.run_control("reload")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.operations().count("build"), 1)
+        self.assertEqual(self.operations(), ["version", "config", "run", "run"])
+        self.assertIn("--validate-config-only", self.calls()[-2])
+        self.assertIn("--reload", self.calls()[-1])
+
+
+@unittest.skipUnless(shutil.which("bash"), "Bash is not installed")
+class BashControlTest(ControlBehavior, unittest.TestCase):
+    interpreter = shutil.which("bash")
+    script_name = "npps4-ctl.sh"
+    options = ("--no-sudo",)
 
 
 @unittest.skipUnless(shutil.which("pwsh"), "PowerShell is not installed")
-class PowerShellControlScriptTest(BashControlScriptTest):
-    """Apply the same deployment behavior checks to PowerShell."""
-
-    interpreter = "pwsh"
+class PowerShellControlTest(ControlBehavior, unittest.TestCase):
+    interpreter = shutil.which("pwsh")
     script_name = "npps4-ctl.ps1"
-    control_options = ()
-
-
-class StartupValidatorTest(unittest.TestCase):
-    """Check candidate isolation, rejection, and tag changes under the lock."""
-
-    def setUp(self) -> None:
-        self.directory = pathlib.Path(
-            self.enterContext(tempfile.TemporaryDirectory())
-        ).resolve()
-        self.log = self.directory / "docker.jsonl"
-        for name, contents in (
-            ("docker", MOCK_DOCKER),
-            ("flock", "#!/bin/sh\nexit 0\n"),
-        ):
-            executable = self.directory / name
-            executable.write_text(contents)
-            executable.chmod(0o755)
-        self.environment = {
-            **os.environ,
-            "PATH": f"{self.directory}{os.pathsep}{os.environ['PATH']}",
-            "MOCK_DOCKER_LOG": str(self.log),
-            "SERVER_IMAGE": "example.test/npps4:master",
-            "IMAGE_POLL_INTERVAL": "120",
-        }
-
-    def validate(self) -> subprocess.CompletedProcess[str]:
-        # Keep the production functions, with temporary host paths and no polling loop.
-        definitions = (
-            (ROOT / "docker/entrypoint-image-updater.sh")
-            .read_text()
-            .split("\ndiscover_project\n", 1)[0]
-        )
-        return subprocess.run(
-            [
-                "bash",
-                "-c",
-                definitions + "\nruntime=$1\nhost_project_dir=$1\nvalidate_startup\n",
-                "validate",
-                str(self.directory),
-            ],
-            env=self.environment,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-
-    def test_validation_uses_isolated_candidate_image_and_readonly_mounts(self) -> None:
-        result = self.validate()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
-        self.assertEqual([call[0] for call in calls], ["image", "run", "image"])
-        candidate = calls[1]
-        self.assertEqual(
-            candidate[:7],
-            ["run", "--rm", "--pull", "never", "--network", "none", "--env"],
-        )
-        self.assertIn("sha256:candidate", candidate)
-        mounts = [
-            candidate[index + 1]
-            for index, argument in enumerate(candidate)
-            if argument == "--mount"
-        ]
-        self.assertEqual(len(mounts), 3)
-        self.assertTrue(all(mount.endswith(",readonly") for mount in mounts))
-
-    def test_incompatible_candidate_aborts(self) -> None:
-        self.environment["MOCK_FAILURE"] = "isolated-validation"
-        result = self.validate()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("could not validate", result.stderr)
-
-    def test_tag_change_during_validation_aborts(self) -> None:
-        self.environment["MOCK_TAG_CHANGED"] = "1"
-        result = self.validate()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("tag changed during validation", result.stderr)
 
 
 if __name__ == "__main__":

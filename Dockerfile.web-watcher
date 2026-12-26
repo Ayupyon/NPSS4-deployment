@@ -1,6 +1,0 @@
-FROM alpine:3.21
-
-RUN apk add --no-cache bash ca-certificates coreutils curl flock jq tini unzip
-COPY entrypoint-web-watcher.sh /usr/local/bin/
-RUN chmod 0755 /usr/local/bin/entrypoint-web-watcher.sh
-ENTRYPOINT ["/sbin/tini", "-g", "--", "/usr/local/bin/entrypoint-web-watcher.sh"]

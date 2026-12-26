@@ -1,260 +1,116 @@
-# NPPS4 Docker Compose 部署仓库
+# NPPS4 Docker Compose 部署指南
 
-本仓库使用 Docker Compose 部署 NPPS4 游戏服、Admin API 与管理前端（由 Caddy 统一反向代理），并提供 Linux/macOS Bash 与 Windows PowerShell 启停脚本。上游 CI 负责将服务端镜像发布至 GHCR，并将管理前端构建产物（`manifest.json` 与 `web-management-dist.zip` 等归档）发布至 GitHub 公开滚动 Release（tag 为 `latest-main`），本部署栈分别独立轮询服务端镜像、远端配置与前端发布。
+在本目录使用 Docker Compose v2 和 Linux 容器。先准备本地配置、密钥和游戏数据，再用控制脚本安装两个指定版本的发布包。`assets-init` 与游戏服、Admin API 共用服务端镜像。初始化完成后由 Caddy 提供统一入口。部署不轮询远端配置或版本，也不挂载 Docker 套接字。
 
----
+## 从旧部署迁移
 
-## 核心特性
+新装可直接从[准备本地文件](#准备本地文件)开始。已有实例请安排维护窗口，先在隔离环境用备份副本演练。
 
-- **CI 镜像自动更新与兼容性护栏**：`image-updater` 定时拉取 GHCR 上的 `SERVER_IMAGE`，检测到 `npps4`、`admin-api` 或 `config-watcher` 的运行镜像 ID 变化时，先使用候选镜像在隔离的 `--network none` 容器中校验当前 `config/config.toml` 与 `keys/`。校验不通过时记录 `incompatible` 并保留线上服务；校验通过后重建上述三个服务端容器并清理无标签旧镜像，`caddy`、`web-watcher` 与 `tunnel` 保持在线不中断。
-- **远端配置自动同步与平滑重载**：`config-watcher` 定时轮询 `CONFIG_URL`（支持 `ETag` / `Last-Modified` 条件请求），通过 NPPS4 Schema 与 RSA 私钥校验后原子写入 `config/config.toml`，并更新 `runtime/restart.token` 通知 `npps4` 与 `admin-api` 优雅重载。远端故障或配置无效时保留当前有效配置；本地已有合法配置时即使远端不可达也可正常启动。
-- **统一网关入口**：Caddy 在 `/admin/*` 提供管理前端并支持 Vue Router History 路由，在 `/game-assets/*` 直接从 `game_assets` 卷提供公开静态资源（拒绝 `.db_`、`beatmaps/`、`catalog_meta.json`、`assets_manifest.json`、`manifest.json` 与 `.previous-*` 等私有/历史路径），将 `/api/*` 转发至 `admin-api`，其余请求转发至 `npps4`。两个后端共用网络命名空间（`network_mode: "service:npps4"`），通过 `runtime/restart.token` 平滑重载。
-- **管理前端滚动发布同步**：`web-watcher` 轮询 GitHub `latest-main` 滚动发布的 `manifest.json`（支持 `If-None-Match`），校验元数据、SHA-256 与 ZIP 安全性后原子切换 `/srv/web-dist/current`。`web_dist` 保留当前版本及最近两个旧版本（`.previous-1`、`.previous-2`）供浏览器升级过渡期回退，直接请求 `/.previous-*` 返回 HTTP 404。
-- **静态资源发布同步**：`assets-watcher` 轮询 `STATIC_ASSETS_MANIFEST_URL`（或响应 `/runtime/assets-sync.trigger` 立即同步），校验发布清单、模块 SHA-256 与 ZIP 安全性后原子切换 `/srv/game-assets/current`（保留 `.previous-1`、`.previous-2`），并与 `config-watcher` 协同更新 `runtime/restart.token` 第 2 行以触发后端平滑重载。
-- **按需启用 `cloudflared` 临时隧道**：通过 `--use-temporary-url`（PowerShell 亦支持 `-UseTemporaryUrl`）启用 `temp-tunnel` profile 将 Caddy 暴露至公网。隧道连接 Caddy 的 Docker 内网专用监听端口，使 `admin-api` 能够获取访客真实 IP；Caddy 健康检查（`/__caddy_health`）仅限容器回环访问。隧道通过公网 `/server_info.json` 校验连通性，且在后端镜像更新或配置重载期间保持原域名不断线。
-- **数据与密钥隔离**：玩家数据（`data/`）、私钥（`keys/`）、生效配置（`config/`）和运行态文件（`runtime/`）均独立挂载至宿主机并纳入 `.gitignore`。
+1. 记录旧 Compose 项目名、镜像、配置和资源版本。暂停写入，能访问本地覆盖后台时先下载 SQLite 热备。妥善保存玩家数据库、活动记录、源素材、`.env`、`config/`、`keys/`、`data/` 和 `runtime/`，包括 `event-stops.json`。外部数据库需单独备份。使用数据库的在线备份功能，或停服后复制完整文件集，避免遗漏 SQLite 的 WAL 数据。
+2. 在**原部署目录**用原项目名和原 Compose 配置运行 `docker compose --profile temp-tunnel down --remove-orphans`，保留卷。先核对项目范围，避免影响其他服务。若旧编排已被替换，用 `docker compose ls -a` 和 `docker ps -a` 查明旧项目及其容器，在原配置副本下按原项目名关停。核对旧的配置、资源、前端轮询容器和镜像更新容器均已退出且不会自动恢复。新控制脚本的 `stop` 只管理当前编排，无法代替这一步。
+3. 保留旧目录、卷及备份，另建新版部署目录。按新样例逐项迁移配置、兼容数据和密钥。旧的 `static_assets.dir` 和 `[static_assets.github]` 会导致启动失败。不要沿用旧重启令牌或将旧资源卷当作发布缓存。核对已有自定义内容是否已保存到本地覆盖库，初始化不会从旧仓库导入编辑记录。
 
----
+## 准备本地文件
 
-## 架构与服务
-
-| 服务 | 镜像来源 | 职责 |
-| :--- | :--- | :--- |
-| `npps4` | `SERVER_IMAGE`（GHCR） | 运行 `main.py`（`NPPS4_CONFIG=/config/config.toml`），每 2 秒监听 `runtime/restart.token` 变化并优雅重启。 |
-| `admin-api` | `SERVER_IMAGE`（GHCR） | 在 `npps4` 网络命名空间内运行 `npps4.run.admin_api:main`（`network_mode: "service:npps4"`），监听 `runtime/restart.token` 优雅重载。 |
-| `config-watcher` | `SERVER_IMAGE`（GHCR） | 轮询 `CONFIG_URL`，校验 TOML Schema 与 RSA 私钥，原子更新 `config/config.toml` 与 `runtime/restart.token`。 |
-| `image-updater` | 本地构建（`Dockerfile.image-updater`） | 轮询 `SERVER_IMAGE`，在隔离容器中校验候选镜像与当前配置的兼容性，随后重建 `npps4`、`admin-api` 与 `config-watcher`。 |
-| `web-watcher` | 本地构建（`Dockerfile.web-watcher`） | 轮询 `WEB_MANIFEST_URL`，校验并解压前端 ZIP 至 `web_dist`，原子切换 `/srv/web-dist/current`。 |
-| `assets-watcher` | 本地构建（`Dockerfile.assets-watcher`） | 轮询 `STATIC_ASSETS_MANIFEST_URL` 并监听触发文件，校验并解压静态资源包至 `game_assets`，原子切换 `/srv/game-assets/current` 并更新 `runtime/restart.token`。 |
-| `caddy` | `caddy:2-alpine` | 按 [`docker/Caddyfile`](docker/Caddyfile) 路由：`/admin/*` 指向 `web_dist`，`/game-assets/*` 指向 `game_assets` 公开文件，`/api/*` 转发至 `admin-api`，其余路径转发至 `npps4`。 |
-| `tunnel` | 本地构建（`Dockerfile.tunnel`） | 可选服务（`profiles: ["temp-tunnel"]`），运行 `cloudflared` Quick Tunnel 指向 Caddy 内部隧道端口。 |
-
-Caddy 在 [`docker/Caddyfile`](docker/Caddyfile) 中开放两个内部监听端口，并配置静态资源访问限制：
-
-两个入口均信任内网代理的转发头，兼容宿主机运行的 Cloudflare Tunnel 与 Compose 内置隧道。游戏服启动脚本与 Admin API 一样，仅信任回环和私有 IPv4 网段的转发头，确保 HTTPS 公网请求生成 HTTPS 下载地址。修改此配置后重启 `npps4` 并重载 Caddy。
-
-- `CADDY_PORT`（默认 `8080`，映射至 `CADDY_BIND_HOST:CADDY_HOST_PORT`）：负责宿主机直连入口。
-- `CADDY_TUNNEL_PORT`（默认 `8081`）：Docker 内网专用的隧道监听端口，配置了 `trusted_proxies static private_ranges` 与 `trusted_proxies_strict`，以便 `admin-api` 准确解析隧道转发的访客 IP。
-- `/__caddy_health`：仅对容器回环地址（`127.0.0.1` / `::1`）返回 `200 ok`，其余来源一律返回 `404`。
-- `/game-assets/*`：从 `game_assets` 提供只读静态资源，仅放行 `<module>/(assets|client)/...` 公开路径（优先 `/current{path}`，回退 `/current/.previous-1{path}`）；请求 `/game-assets` 根路径或匹配 `/.previous-*`、`/.`、`/..`、`/beatmaps`、`/*.db_`、`/catalog_meta.json`、`/assets_manifest.json`、`/manifest.json` 的路径一律返回 `404`。
-
----
-
-## 上游 CI 产物约定
-
-- **服务端镜像（`SERVER_IMAGE`）**：由上游 CI 发布至 GHCR（例如 `ghcr.io/ayupyon/npps4:master`），镜像内包含 `/app` 应用代码、`/opt/venv` Python 虚拟环境以及 `org.opencontainers.image.revision` OCI 标签。**注意：GHCR 新发布的镜像包默认为私有（Private），需在 GitHub Packages 设置中将其改为公开（Public）；若保持私有，请在宿主机预先执行 `docker login ghcr.io`。**
-- **前端滚动发布（`WEB_MANIFEST_URL`）**：由上游 CI 发布至 GitHub 公开滚动 Release（tag 为 `latest-main`），包含 `manifest.json` 与前端 ZIP 归档（如 `web-management-dist.zip`）。`web-watcher` 校验 `manifest.json` 时要求包含以下字段：
-  - `revision`：40 位小写十六进制 Git commit SHA
-  - `built_at`：UTC ISO-8601 时间戳（`Z` 或 `+00:00` 结尾）
-  - `base_path`：必须严格为 `"/admin/"`
-  - `filename`：`.zip` 归档文件名（不得包含路径分隔符或 `..`）
-  - `sha256`：归档文件的 64 位小写十六进制 SHA-256 摘要
-  ZIP 归档根目录必须包含非空的 `index.html` 与 `assets/` 目录，且不得包含符号链接或路径穿越条目。
-
----
-
-## 环境要求
-
-- Docker Engine（或 Docker Desktop）与 Docker Compose 插件（`docker compose` v2）
-- 宿主机运维脚本支持：
-  - Linux / macOS：Bash（`./npps4-ctl.sh`，默认通过 `sudo docker` 执行，可通过 `--no-sudo` 关闭）
-  - Windows：Windows PowerShell 5.1+ 或 PowerShell 7+（`.\npps4-ctl.ps1`）
-
----
-
-## 快速开始
-
-### 1. 准备环境变量与远端配置
-
-复制模板并填写必填项：
+首次安装在空目录结构下复制样例。已有同名文件时请先比对，避免覆盖。
 
 ```bash
+mkdir -p config keys data runtime offline
 cp .env.example .env
-# 启动前请先编辑 .env
+cp config.sample.toml config/config.toml
 ```
-
-Windows PowerShell：
 
 ```powershell
+New-Item -ItemType Directory -Path config,keys,data,runtime,offline -Force
 Copy-Item .env.example .env
-# 启动前请先编辑 .env
+Copy-Item config.sample.toml config/config.toml
 ```
 
-编辑 `.env` 并确认以下三个核心配置：
+### 指定已发布的版本
 
-- `SERVER_IMAGE`：GHCR 服务端镜像地址与标签（例如 `ghcr.io/ayupyon/npps4:master`）
-- `WEB_MANIFEST_URL`：`latest-main` 滚动发布的 `manifest.json` 下载地址
-- `CONFIG_URL`：远端 `config.toml` 下载地址
+编辑 [`.env.example`](.env.example) 的本地副本 `.env`。**先确认三个版本已发布、可获取且彼此兼容**。应用版本留空，不能直接启动。若尚无兼容的应用版本，请等待发布。资源标签与应用标签分别选取，不能相互替代。
 
-在远端 `config.toml` 的 `[admin_api]` 段中配置 `admin_password_hash`（可使用服务端仓库的 `python scripts/set_admin_password.py` 生成）。建议设置固定的随机 `session_secret`，以在 API 重载后保留管理会话；通过 HTTPS 临时隧道访问时，请将 `cookie_secure` 设为 `true`。
+| 设置 | 要填写的内容 |
+| --- | --- |
+| `SERVER_IMAGE` | 完整服务端镜像引用，须以 `:vX.Y.Z` 结尾，支持本地覆盖、初始化命令和所需活动修正。私有镜像需要在执行 Docker 的账户下先登录镜像仓库。 |
+| `BASE_ASSETS_TAG` | `NPPS4-base-assets` 的 `vX.Y.Z-resources`，样例为 `v59.4.0-resources`。客户端构建包不能用作游戏服基线。 |
+| `WEB_TAG` | 与所选 Admin API 兼容的 `web-management` 发布标签 `vX.Y.Z`，构建路径须为 `/admin/`。 |
+| `BASE_ASSETS_REPO`、`WEB_REPO` | 联网获取时分别填对应仓库的完整两段式标识，即服务端命令 `--repo <slug>` 接受的值。使用离线输入的那一项可以留空。 |
+| `GITHUB_TOKEN` | 可选的发布附件读取凭据，仅传给 `assets-init`。镜像仓库登录另行处理。 |
+| `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` | 按需配置发布包下载与隧道的代理，保留本机和容器内服务的直连例外。Docker 引擎拉取镜像的代理单独配置。 |
 
-> 如服务端使用自定义 RSA 私钥，请将私钥文件放入 `./keys/`，并在远端 `config.toml` 中将 `server_private_key` 设为 `/keys/<你的私钥文件名>`；若私钥已加密，可在 `.env` 中配置 `NPPS_KEY_PASSWORD`。
+三个数字段除单个零外均不得有前导零。不要使用滚动标签、分支、预发布后缀或镜像摘要替代精确标签。保存已验证的版本组合及其原始附件，以便恢复。
 
-### 2. 启动服务
+### 配置、私钥与主数据
+
+- 编辑 [配置样例](config.sample.toml) 的本地副本 `config/config.toml`。`[main]` 中设置独立的 `secret_key`，迁移时保留原值。将与客户端公钥匹配的 RSA 私钥放在 `keys/server_private_key.pem`，`server_private_key` 使用容器绝对路径 `/keys/server_private_key.pem`。不得使用镜像内置默认密钥、公钥或解析后指向 `/keys` 之外的文件。加密私钥可通过 `NPPS_KEY_PASSWORD` 提供口令。
+- 在 `[admin_api]` 填入 `admin_password_hash`，可在已安装依赖的服务端源码目录运行 `python scripts/set_admin_password.py` 交互生成。使用固定的随机 `session_secret` 保持重载后的会话。仅通过 HTTPS 访问时设置 `cookie_secure = true`。限制本地文件与备份的访问权限，不要提交实际配置、数据或凭据。
+- 保持样例中的 `[static_assets]` 路径和健康检查地址。玩家库默认是 `data/main.sqlite3`，独立覆盖库是 `data/overlays.sqlite`。若使用外部数据库，请核对 `[database].url`、容器网络与驱动可用性。
+- 样例使用 `[download] backend = "none"`，不会自动下载其余 59.4 游戏主数据。将匹配版本的 `achievement.db_`、`effort.db_`、`exchange.db_`、`game_mater.db_`、`museum.db_`、`scenario.db_`、`subscenario.db_` 等置于宿主机 `data/db/59.4/`（容器 `/app/data/db/59.4/`），也可从 `data/db/` 回退读取。需要其他下载功能时配置可用的 `[download]` 后端。资源基线仅覆盖部分游戏数据，配置预检不会验证这些数据库是否齐全。
+
+## 缓存与离线预检
+
+`RELEASE_CACHE=release_cache` 使用默认命名卷。需要在宿主机检查文件时改用 `RELEASE_CACHE=./cache`，在支持 POSIX 文件锁、符号链接和硬链接的文件系统上运行。`runtime/` 也需要支持文件锁和符号链接。两种模式都把缓存父目录挂到 `/srv/release-cache`，仅初始化容器可写。切换挂载方式时需重新初始化。
+
+- `base-assets/` 和 `web/` 各自保存 `releases/`、`current` 和有历史时的 `.previous-1`。每棵树保留两个版本。相同 SHA-256 的**解压后预览 WebP 文件**在同一文件系统中复用硬链接，跨设备时可回退复制。分片 ZIP 只是传输格式。
+- 联网安装时留空两个 `*_FROM_DIR`。离线安装时将完整资源附件放入 `offline/base-assets/`，包括 `SHA256SUMS`、`manifest.json`、四个模块包和全部预览分片。将 `web-management-dist.zip`、`manifest.json` 和 `SHA256SUMS` 放入 `offline/web/`。前端必须只有一个 ZIP，根目录有 `index.html`，摘要文件覆盖 ZIP 和清单。
+- `OFFLINE_DIR` 是宿主机路径，另两项是**容器中的绝对路径**。可分别选用本地或联网来源。前端也可指定 ZIP 的容器路径，仍需保留同目录的清单和校验文件。即使离线也要填写匹配版本的标签。
+
+```dotenv
+OFFLINE_DIR=./offline
+BASE_ASSETS_FROM_DIR=/srv/offline/base-assets
+WEB_FROM_DIR=/srv/offline/web
+```
+
+在已具备 Docker 权限的终端执行以下只检查输入的命令。离线环境须预先备好所选服务端镜像和 `caddy:2-alpine`。预检检查版本格式、来源路径或仓库标识、本地配置和密钥，不会下载、验证附件内容或切换缓存。
 
 ```bash
-# Linux / macOS
-./npps4-ctl.sh start
-
-# Windows PowerShell
-.\npps4-ctl.ps1 start
+docker compose config --quiet
+docker compose run --rm --no-deps --pull never -T assets-init --validate-only
 ```
 
-每次 `start` 和 `restart` 都会按顺序完成以下步骤，任一步失败即中止：
+如需在切换前完整验证附件，请使用**独立的部署目录、项目名、缓存和运行目录**，在该副本中运行 `docker compose run --rm --no-deps --pull never -T assets-init`。它会实际安装两个包并写入令牌。不要对在线实例直接运行该命令。
 
-1. 执行 `docker compose pull --policy always --ignore-buildable`，检查并拉取 `SERVER_IMAGE` 与 Caddy 当前配置标签的最新镜像。
-2. 执行 `docker compose build --pull`，更新基础镜像并构建 `image-updater`、`web-watcher`、`assets-watcher`；启用临时隧道时还会构建 `tunnel`。构建保留缓存，基础镜像与本地文件均未变化时复用已有层。
-3. 若已有 `config/config.toml`，通过新构建的 `image-updater` 执行一次性 `--validate-startup` 校验：获取配置锁，使用候选服务端镜像的确切 ID 在 `--network none` 隔离容器中校验当前配置与 RSA 私钥，并确认镜像标签在校验期间未变化。首次部署尚无本地配置时，由 `config-watcher` 在启动后下载并校验远端配置。
-4. 执行 `docker compose up -d --no-build --pull never`，使用准备好的镜像启动服务；镜像或配置变化的现有容器会被重建。
+## 启停和维护
 
-准备镜像与校验配置期间，控制脚本不会停止现有服务或清除临时隧道 URL；`restart` 会在准备成功后才停止并重新启动部署栈。运行中的 `image-updater` 仍按原有周期独立检查服务端更新。
+在部署目录选择对应平台的命令。Bash 默认使用 `sudo`，已有 Docker 权限时可加 `--no-sudo`。PowerShell 直接调用 Docker。
 
-`--use-temporary-url`（PowerShell 亦支持 `-UseTemporaryUrl`）会在上述各阶段统一启用 `temp-tunnel` profile。`--build` / `-Build` 继续作为兼容参数接受，默认流程已包含构建。
+| 用途 | Bash | PowerShell |
+| --- | --- | --- |
+| 首次启动 | `./npps4-ctl.sh start` | `.\npps4-ctl.ps1 start` |
+| 检查服务与应用状态 | `./npps4-ctl.sh status` | `.\npps4-ctl.ps1 status` |
+| 跟踪游戏服日志 | `./npps4-ctl.sh logs npps4 -f` | `.\npps4-ctl.ps1 logs npps4 -Follow` |
+| 重载配置 | `./npps4-ctl.sh reload` | `.\npps4-ctl.ps1 reload` |
+| 安装版本并重启 | `./npps4-ctl.sh restart` | `.\npps4-ctl.ps1 restart` |
+| 停止整套服务和隧道 | `./npps4-ctl.sh stop` | `.\npps4-ctl.ps1 stop` |
 
-“最新”指当前配置标签的最新镜像：`alpine:3.21`、`caddy:2-alpine` 等标签仅跟踪各自版本范围；`Dockerfile.tunnel` 中固定的 `CLOUDFLARED_VERSION` 需另行修改才会升级版本号。固定 digest 的镜像保持该 digest 对应的版本。
+`start` 和 `restart` 都会拉取缺失的镜像，预检通过后停止 Caddy、Admin API 和游戏服，依次安装基线和前端，再按游戏服、Admin API、Caddy 的顺序启动并等待健康检查。每个服务最多等待 180 秒。即使镜像和标签未变化，重新初始化仍需要可用的发布来源。脚本用临时容器执行初始化，诊断时请保留终端输出。
 
-默认可通过以下本地地址访问各入口：
+- 仅改本地 TOML 或密钥文件时使用 `reload`。脚本用本地镜像重新验证输入，更新 `runtime/restart.token` 第一行，保留第二行的编译版本。两个后端会重新加载。命令返回后再核实健康状态。改动 `.env`、镜像、挂载或发布标签时使用 `restart`。
+- 管理后台的「应用变更」会编译服务端暂存内容。涉及游戏玩法的变更通过令牌第二行触发游戏服优雅重载，Admin API 继续处理请求。仅 Global Apply 期间的游戏健康校验失败会触发编译器回退。`runtime/compiled/apply-status.json` 记录应用状态，`runtime/event-stops.json` 供两个后端共享。
+- 日志可指定 `npps4`、`admin-api`、`assets-init`、`caddy` 或 `tunnel`。默认 `NPPS4_WORKER=1`，进程优雅退出等待 `GRACEFUL_STOP_TIMEOUT=15` 秒，容器停止宽限期 `NPPS4_STOP_GRACE_PERIOD=30s`。为容器预留足够的退出时间。
 
-- 管理前端：`http://127.0.0.1:8080/admin/`
-- Admin API 健康检查：`http://127.0.0.1:8080/api/v1/health`
-- 游戏服信息：`http://127.0.0.1:8080/server_info.json`
+## 访问和验收
 
-容器内的 `NPPS4_PORT` 请保持为 `51376`，以便同网络命名空间内的 Admin API 在线监测通过 `127.0.0.1:51376` 探测游戏服；如需修改宿主机监听端口，请调整 `NPPS4_HOST_PORT` 或 `CADDY_HOST_PORT`。
+默认访问本机 `127.0.0.1:8080`。`CADDY_BIND_HOST` 和 `CADDY_HOST_PORT` 控制常规映射，另有固定的 `127.0.0.1:8090` 映射，请避免端口冲突。直连游戏端口由 `NPPS4_BIND_HOST` 和 `NPPS4_HOST_PORT` 控制，默认 `127.0.0.1:51376`。
 
-### 3. 从旧版 Git 部署迁移
+1. 检查 `/server_info.json` 和 `/api/v1/health`。Caddy 将普通请求转到游戏服，`/api/` 转到共享游戏服网络的 Admin API（默认 `51377`）。
+2. 打开 `/admin/`，确认登录、页面刷新、覆盖版本和差异展示正常。入口文件来自 `/srv/release-cache/web/current`。普通页面路径未命中文件时回退到入口页并返回 200。升级后若旧页面请求的 `/admin/assets/*` 文件返回 404，请刷新入口页。
+3. 验证 `/game-assets/` 的公开文件，按 `compiled/current` → `compiled/.previous-1` → `base-assets/current` 顺序查找。确认数据库、谱面目录、清单和历史路径不可直接访问。游戏服按编译目录、官方基线、`[download]` 分层读取。两种回退次序适用不同请求。
 
-切换至当前 Compose 编排前，请先停止旧版部署栈，防止旧版 `watcher` 继续写入共享配置；若已覆盖 `docker-compose.yml`，请使用 `docker stop` 按容器名停止残留的旧 `watcher` 容器。随后参照 `.env.example` 更新现有 `.env` 并执行 `start`。新部署栈会直接复用 `config/`、`data/`、`keys/`、`runtime/` 与 `web_dist` 命名卷；确认新栈运行稳定后，可自行清理遗留的旧源码和虚拟环境命名卷。
+### 可选临时隧道
 
-### 4. 开启临时公网 URL（可选）
+使用 `./npps4-ctl.sh start --use-temporary-url` 或 `.\npps4-ctl.ps1 start -UseTemporaryUrl`，`restart` 也接受该参数。首次启用且本地没有隧道镜像时脚本会构建它。`temp-tunnel` 通过 Caddy 内网端口 `8081` 对外公开整套入口，包括管理后台。请先配置管理员认证与 HTTPS Cookie。
 
-在 `start` 或 `restart` 时传入 `--use-temporary-url`（PowerShell 亦支持 `-UseTemporaryUrl`），即可按需启动 Cloudflare Quick Tunnel：
+隧道通过公网 `/server_info.json` 校验后将地址写入 `runtime/tunnel-url.txt`，状态写入 `runtime/tunnel-state.json`。用 `url` 查询地址，超时后查看 `logs tunnel`。`TUNNEL_READY_TIMEOUT` 默认 45 秒，`CLOUDFLARED_PROTOCOL` 可选 `auto`、`http2`、`quic`。已运行的隧道可能在重启期间保留，地址存在不代表后端已恢复。要关闭隧道并仅在本地运行，请先 `stop` 再无隧道参数 `start`。
 
-```bash
-# Linux / macOS
-./npps4-ctl.sh start --use-temporary-url
+## 失败恢复
 
-# Windows PowerShell（同时支持 -UseTemporaryUrl 与 --use-temporary-url）
-.\npps4-ctl.ps1 start --use-temporary-url
-```
+| 现象 | 处理 |
+| --- | --- |
+| 预检失败 | 此时脚本尚未停止运行中的服务。检查镜像、版本格式、来源、路径及密钥，修正后重试。 |
+| 一个包安装失败 | 保持后端和 Caddy 停止。两棵缓存树独立切换，失败的一棵保留原版本，另一棵可能已经更新。修正输入或恢复上次验证的完整版本组合与来源，重新执行 `restart`。不要手动删掉 `runtime/release-in-progress` 或强行改指针。 |
+| 服务未就绪 | 脚本尝试停下三个服务。查看日志，核对主数据、数据库迁移、权限、端口和镜像兼容性。必要时停服恢复与旧版匹配的配置、数据及运行目录备份，再重新安装旧组合。 |
+| 目录应用失败 | 查看 `status`、游戏服及 Admin API 日志并核对实际生效版本。修正暂存错误或在管理后台选择留存快照回滚。覆盖快照不会回滚镜像、发布包或玩家库。 |
 
-`tunnel` 会等待 `caddy` 就绪后，主动探测公网 `<url>/server_info.json` 返回 HTTP 200 且为合法 JSON 对象，随后输出临时公网地址、客户端配置地址（`/server_info.json`）、管理页地址（`/admin/`）以及持久化文件路径 `./runtime/tunnel-url.txt`。
-
-`Dockerfile.tunnel` 从官方 `cloudflare/cloudflared:${CLOUDFLARED_VERSION}` 镜像提取对应系统架构的 `cloudflared` 二进制文件（支持 Linux AMD64 与 ARM64）。
-
----
-
-## 自动轮询与兼容性护栏
-
-- **服务端镜像更新（`image-updater`）**：每 `IMAGE_POLL_INTERVAL` 秒拉取一次 `SERVER_IMAGE`。当 `npps4`、`admin-api`、`config-watcher` 中任一容器的镜像 ID 与目标不一致时，`image-updater` 获取 `/runtime/.config-watcher.lock` 文件锁，并使用候选镜像启动隔离的 `--rm --pull never --network none` 临时容器运行 `entrypoint-config-watcher.sh --validate /config/config.toml` 校验配置与 RSA 私钥。若校验失败，则将 `status: "incompatible"` 写入 `runtime/image-update-status.json` 并保持现有容器运行；若校验通过且标签在校验期间未发生变化，则重建 `npps4`、`admin-api` 与 `config-watcher` 并清理无标签的旧镜像 ID。
-- **远端配置同步（`config-watcher`）**：每 `CONFIG_POLL_INTERVAL` 秒轮询一次 `CONFIG_URL`（本地配置就绪后自动携带 `If-None-Match` 与 `If-Modified-Since`）。新下载的配置需通过 NPPS4 `ConfigData` Schema 与 RSA 私钥校验，才会在锁保护下原子替换 `config/config.toml` 并更新 `runtime/restart.token`。`npps4` 与 `admin-api` 每 2 秒检查一次 `restart.token`，检测到变化后发送 `SIGTERM`（超时 `GRACEFUL_STOP_TIMEOUT` 后升级为 `SIGKILL`）完成平滑重载。
-- **管理前端发布（`web-watcher`）**：每 `WEB_POLL_INTERVAL` 秒轮询一次 `WEB_MANIFEST_URL`（存在激活版本时携带 `If-None-Match`）。当 `manifest.json` 中的 `sha256` 变化时，下载对应归档并校验 SHA-256 与 ZIP 安全性（拒绝符号链接与路径穿越），确认根目录存在非空 `index.html` 与 `assets/` 后解压发布，链接 `.previous-1` 与 `.previous-2` 并原子切换 `/srv/web-dist/current`。清单校验失败、404 或哈希不匹配时保持当前版本在线并等待下轮重试。
-- **静态资源同步（`assets-watcher`）**：每 `STATIC_ASSETS_POLL_INTERVAL` 秒轮询一次 `STATIC_ASSETS_MANIFEST_URL`（为空时保持空闲等待）。向 `/runtime/assets-sync.trigger`（`STATIC_ASSETS_SYNC_TRIGGER`）写入或更新内容可立即触发一次同步。`assets-watcher` 校验 `manifest.json`（`schema_version == 1`）、各模块 SHA-256 与 ZIP 安全性（拒绝符号链接与路径穿越），对未变更模块通过硬链接复用（遇 `EXDEV`/`EMLINK` 时回退为复制），若目标版本为 `.previous-1` 则直接复用已保留目录实现快速回滚；随后原子切换 `/srv/game-assets/current`（维护 `.previous-1` 与 `.previous-2`），并在 `/runtime/.config-watcher.lock` 锁保护下更新 `runtime/restart.token` 第 2 行（`assets-revision=<revision>`）同时保留第 1 行的配置 SHA-256（`config-watcher` 更新配置时亦会保留第 2 行）。每次轮询还会先对账已激活的 `current` 与 `restart.token`，防止切换与写令牌之间意外退出导致重载遗漏。
-
-> **Docker Socket 安全说明**：`image-updater` 通过挂载 `/var/run/docker.sock` 管理本 Compose 项目。拥有 Docker Socket 权限等同于控制宿主机 Docker 守护进程，请仅使用受信任的部署文件与镜像。`image-updater` 通过自身容器标签识别 Compose 项目名、宿主机工作目录与配置文件列表，并从只读挂载 `/deploy` 读取编排文件与 `.env`。请将需要持久生效的 Compose 插值变量全部写入 `.env`，确保宿主机与容器内的 `docker compose` 解析结果一致。
-
----
-
-## 启停与运维命令
-
-> **Linux / macOS `sudo` 说明**：`./npps4-ctl.sh` 默认通过 `sudo docker` 执行容器命令；在子命令前或后传入 `--no-sudo` 可改为直接调用 `docker`。
->
-> **PowerShell 参数兼容说明**：`.\npps4-ctl.ps1` 同时支持 PowerShell 风格开关（如 `-UseTemporaryUrl`、`-ConfigUrl`、`-Build`、`-Follow`）与 POSIX 风格参数（如 `--use-temporary-url`、`--config-url`、`--build`、`--follow`、`-f`）。
-
-| 操作 | Bash（`./npps4-ctl.sh [--no-sudo]`） | PowerShell（`.\npps4-ctl.ps1`） |
-| :--- | :--- | :--- |
-| 启动 | `./npps4-ctl.sh start [--use-temporary-url] [--config-url URL] [--build]` | `.\npps4-ctl.ps1 start [-UseTemporaryUrl] [-ConfigUrl URL] [-Build]` |
-| 停止 | `./npps4-ctl.sh stop` | `.\npps4-ctl.ps1 stop` |
-| 重启 | `./npps4-ctl.sh restart [--use-temporary-url]` | `.\npps4-ctl.ps1 restart [-UseTemporaryUrl]` |
-| 查看状态 | `./npps4-ctl.sh status` | `.\npps4-ctl.ps1 status` |
-| 读取公网 URL | `./npps4-ctl.sh url` | `.\npps4-ctl.ps1 url` |
-| 查看日志 | `./npps4-ctl.sh logs [SERVICE] [-f\|--follow]` | `.\npps4-ctl.ps1 logs [SERVICE] [-Follow\|-f]` |
-
-`logs` 可选的 `SERVICE` 名称为：`npps4`、`admin-api`、`config-watcher`、`image-updater`、`web-watcher`、`caddy`、`tunnel`。
-
-执行 `status` 会输出 `docker compose --profile temp-tunnel ps -a` 以及以下运行态信息（存在时显示）：
-
-- `Server image revision`（`runtime/server-image-revision.txt`）
-- `Image update status`（`runtime/image-update-status.json`）
-- `Config updated`（`runtime/config-updated.txt`）
-- `Config update status`（`runtime/config-status.json`）
-- `Web revision`（`runtime/web-revision.txt`）
-- `Web deploy status`（`runtime/web-deploy-status.json`）
-- `Temporary public URL` 与 `Admin URL`（临时隧道就绪时显示）
-
----
-
-## 环境变量说明
-
-| 变量名 | 默认值 | 说明 |
-| :--- | :--- | :--- |
-| `SERVER_IMAGE` | （必填） | GHCR 服务端镜像与标签，例如 `ghcr.io/ayupyon/npps4:master` |
-| `IMAGE_POLL_INTERVAL` | `120` | 服务端镜像轮询间隔（秒） |
-| `WEB_MANIFEST_URL` | （必填） | `latest-main` 滚动发布 `manifest.json` 的 HTTP(S) 地址 |
-| `WEB_POLL_INTERVAL` | `120` | 前端清单轮询间隔（秒） |
-| `WEB_ARCHIVE_URL` | （由清单推导） | 可选的归档 ZIP 直链地址（留空时按清单所在目录拼接清单中的 `filename`） |
-| `WEB_AUTH_HEADER` | （空） | 可选的单个自定义 HTTP 请求头，同时用于清单与归档下载 |
-| `STATIC_ASSETS_MANIFEST_URL` | `https://github.com/Ayupyon/NPPS4-static-resources/releases/download/latest-main/manifest.json` | 静态资源发布 `manifest.json` 地址；留空时 `assets-watcher` 空闲等待 |
-| `STATIC_ASSETS_POLL_INTERVAL` | `60` | 静态资源清单轮询间隔（秒） |
-| `STATIC_ASSETS_TOKEN` | （空） | 可选 GitHub Token，供 `assets-watcher` 读取私有 GitHub Release 资产（通过 GitHub Releases API 鉴权下载） |
-| `STATIC_ASSETS_GITHUB_TOKEN` | （空） | 可选 GitHub Token，传递给 `admin-api` 用于 Phase 2 提交静态资源变更 |
-| `STATIC_ASSETS_SYNC_TRIGGER` | `/runtime/assets-sync.trigger` | 变更该触发文件时，`assets-watcher` 立即执行一次同步检查 |
-| `CONFIG_URL` | （必填） | 远端 `config.toml` 下载地址 |
-| `CONFIG_POLL_INTERVAL` | `60` | 远端配置轮询间隔（秒） |
-| `CONFIG_AUTH_HEADER` | （空） | 可选的单个自定义 HTTP 请求头，用于远端配置下载 |
-| `NPPS4_BIND_HOST` / `NPPS4_HOST_PORT` | `127.0.0.1` / `51376` | 游戏服在宿主机的绑定地址与映射端口 |
-| `NPPS4_PORT` / `NPPS4_WORKER` | `51376` / `1` | 容器内游戏服监听端口与 worker 数量 |
-| `NPPS_KEY_PASSWORD` | （空） | 加密 RSA 服务器私钥的解锁密码 |
-| `GRACEFUL_STOP_TIMEOUT` / `NPPS4_STOP_GRACE_PERIOD` | `15` / `30s` | 游戏服与 Admin API 进程优雅退出超时（秒）及 Docker 容器总停止宽限时间 |
-| `ADMIN_API_PORT` | `51377` | `npps4` 网络命名空间内的 Admin API 监听端口 |
-| `CADDY_BIND_HOST` / `CADDY_HOST_PORT` | `127.0.0.1` / `8080` | Caddy 网关在宿主机的绑定地址与映射端口 |
-| `CADDY_PORT` / `CADDY_TUNNEL_PORT` | `8080` / `8081` | Caddy 容器内分别服务宿主机流量与隧道流量的独立监听端口 |
-| `CLOUDFLARED_PROTOCOL` | `auto` | `cloudflared` 传输协议，可选 `auto`、`http2`、`quic` |
-| `TUNNEL_READY_TIMEOUT` | `45` | 启停脚本等待临时隧道就绪的超时秒数 |
-
-> 私有请求头请在 `.env` 中加引号，例如 `CONFIG_AUTH_HEADER='Authorization: Bearer ...'`。当设置 `CONFIG_AUTH_HEADER` 或 `WEB_AUTH_HEADER` 时，下载请求不会跟随 HTTP 重定向，目标必须为直链；未设置鉴权头时最多跟随 5 次重定向（包括 GitHub Release 资产下载跳转）。
-
----
-
-## 目录、挂载卷与运行态文件
-
-### 宿主机挂载与命名卷
-
-| 宿主机路径 / 卷名 | 容器内目标与权限 | 说明 |
-| :--- | :--- | :--- |
-| `./data` | `/app/data`（`npps4`、`admin-api` 读写） | 持久化游戏数据、玩家数据库与 Admin API 数据 |
-| `./keys` | `/keys`（`config-watcher`、`npps4`、`admin-api` 只读） | 自定义 RSA 服务器私钥 |
-| `./config` | `/config`（`config-watcher` 读写，`npps4`、`admin-api` 只读） | 存放已校验生效的 `config.toml` |
-| `./runtime` | `/runtime`（各 watcher/updater/tunnel 读写，后端只读） | 共享运行态状态、文件锁、重载令牌与隧道状态文件 |
-| `.` | `/deploy`（`image-updater` 只读） | 供 `image-updater` 读取 Compose 文件与 `.env` |
-| `/var/run/docker.sock` | `/var/run/docker.sock`（`image-updater`） | 宿主机 Docker 守护进程 Socket，用于拉取镜像并重建后端服务 |
-| `./docker/Caddyfile` | `/etc/caddy/Caddyfile`（`caddy` 只读） | Caddy 路由与静态资源配置 |
-| `./docker/entrypoint-*.sh` | `/usr/local/bin/entrypoint-*.sh`（各对应服务只读） | `config-watcher`、`npps4`、`admin-api` 入口脚本 |
-| `game_assets`（命名卷） | `/srv/game-assets`（`assets-watcher` 读写，`npps4`、`admin-api`、`caddy` 只读） | 当前激活静态资源版本（`current` 指向 `releases/<revision>`）及历史版本（`.previous-1`、`.previous-2`） |
-| `web_dist`（命名卷） | `/srv/web-dist`（`web-watcher` 读写，`caddy` 只读） | 当前激活版本（`current`）及最近两个旧版本（`.previous-1`、`.previous-2`） |
-
-### 运行态状态文件
-
-| 文件路径 | 内容说明 |
-| :--- | :--- |
-| `runtime/server-image-revision.txt` | 当前服务端镜像的 OCI revision（不可用时为 `unknown`）与仓库 digest |
-| `runtime/image-update-status.json` | 最近一次镜像轮询状态（`unchanged`、`updated`、`retrying`、`incompatible`、`rollout_failed`、`idle`）与候选镜像信息 |
-| `runtime/config-updated.txt` | 最近一次记录的配置变更 UTC 时间 |
-| `runtime/config-status.json` | 最近一次配置轮询状态（`updated`、`unchanged`、`retrying`） |
-| `runtime/restart.token` | 两行重载令牌（第 1 行为 `config/config.toml` SHA-256 指纹，第 2 行为 `assets-revision=<revision>`），由 `config-watcher` 与 `assets-watcher` 在 `.config-watcher.lock` 锁下协同更新，供 `npps4` 与 `admin-api` 监听触发重载 |
-| `runtime/assets-sync.trigger` | 可选触发文件（由 `STATIC_ASSETS_SYNC_TRIGGER` 指定）；更新内容或时间戳可通知 `assets-watcher` 立即同步 |
-| `runtime/web-revision.txt` | 当前激活的前端 revision 与记录的部署时间 |
-| `runtime/web-deploy-status.json` | 最近一次前端轮询状态（`updated`、`unchanged`、`retrying`）与候选发布信息 |
-| `runtime/tunnel-url.txt` / `runtime/tunnel-state.json` | 当前临时公网 URL 与隧道生命周期状态（`starting`、`ready`、`stopped`） |
-
----
-
-## 常见排查与回滚
-
-- **查看状态与脱敏日志**：运行 `./npps4-ctl.sh status`（或 `.\npps4-ctl.ps1 status`）查看整体状态，并使用 `./npps4-ctl.sh logs <service>` 排查报错。Watcher 日志与 `runtime/*.json` 中的诊断信息均已隐藏配置内容与密钥密码。
-- **GHCR 镜像拉取失败（`image-update-status.json` 显示 `retrying`）**：核对 `.env` 中的 `SERVER_IMAGE`，并确认该包已在 GitHub Packages 设置中设为 **Public**（新建 GHCR 包默认为 Private）；若保持私有，请在宿主机执行 `docker login ghcr.io`。
-- **候选镜像不兼容或远端配置无效（`incompatible` / `retrying`）**：旧版本容器与现有 `config/config.toml` 会继续保持在线。查看 `config-watcher` 或 `image-updater` 日志，修正远端 `config.toml` 或 `keys/` 中的私钥，或等待上游发布兼容的新镜像。
-- **前端更新失败（`web-deploy-status.json` 显示 `retrying`）**：`web_dist/current` 中的现网版本保持不受影响。检查 `WEB_MANIFEST_URL`（及可选 `WEB_ARCHIVE_URL`）是否可达、`manifest.json` 的 `base_path` 是否为 `"/admin/"`，以及配置了 `WEB_AUTH_HEADER` 时是否使用了无重定向的直链。
-- **临时隧道启动超时或退出**：运行 `./npps4-ctl.sh logs tunnel` 查看 `cloudflared` 日志；部分网络环境下若 QUIC/UDP 受阻，可在 `.env` 中设置 `CLOUDFLARED_PROTOCOL=http2` 后重启，或适当调大 `TUNNEL_READY_TIMEOUT`。
-- **回滚服务端镜像**：在 `.env` 中将 `SERVER_IMAGE` 固定为已知正常的旧版标签或不可变 digest（可从 `runtime/server-image-revision.txt` 获取，例如 `ghcr.io/ayupyon/npps4@sha256:...`），随后执行 `./npps4-ctl.sh restart`（或 `.\npps4-ctl.ps1 restart`）使 `image-updater` 与服务端容器加载新配置。
-- **回滚配置或前端**：将 `CONFIG_URL` 指向的远端配置恢复至上一版本（或在 `.env` 中更换 `CONFIG_URL` 后执行 `restart`）；前端回滚可由上游更新 `latest-main` 发布，或在 `.env` 中将 `WEB_MANIFEST_URL`（及 `WEB_ARCHIVE_URL`）指向历史版本清单后执行 `restart`。
-- **架构与设计细节**：参阅 [PLAN.md](./PLAN.md)。
+更多实现细节和回归方法见[部署设计与验收](PLAN.md)。
