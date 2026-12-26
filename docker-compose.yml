@@ -2,85 +2,86 @@ x-proxy-env: &proxy-env
   HTTP_PROXY: "${HTTP_PROXY:-}"
   HTTPS_PROXY: "${HTTPS_PROXY:-}"
   ALL_PROXY: "${ALL_PROXY:-}"
-  NO_PROXY: "${NO_PROXY:-localhost,127.0.0.1,::1,npps4,admin-api,caddy,config-watcher,web-watcher,assets-watcher}"
+  NO_PROXY: "${NO_PROXY:-localhost,127.0.0.1,::1,npps4,admin-api,caddy}"
   http_proxy: "${HTTP_PROXY:-}"
   https_proxy: "${HTTPS_PROXY:-}"
   all_proxy: "${ALL_PROXY:-}"
-  no_proxy: "${NO_PROXY:-localhost,127.0.0.1,::1,npps4,admin-api,caddy,config-watcher,web-watcher,assets-watcher}"
+  no_proxy: "${NO_PROXY:-localhost,127.0.0.1,::1,npps4,admin-api,caddy}"
 
 services:
-  config-watcher:
-    image: "${SERVER_IMAGE:?Set SERVER_IMAGE in .env}"
-    command: ["/usr/local/bin/entrypoint-config-watcher.sh"]
-    restart: unless-stopped
+  assets-init:
+    image: "${SERVER_IMAGE:?Set SERVER_IMAGE to an exact version tag}"
+    entrypoint: ["/usr/bin/tini", "-g", "--", "/opt/venv/bin/python", "/deploy/entrypoint-assets-init.py"]
+    command: []
+    restart: "no"
     environment:
       <<: *proxy-env
-      CONFIG_URL: "${CONFIG_URL:?Set CONFIG_URL in .env}"
-      CONFIG_POLL_INTERVAL: "${CONFIG_POLL_INTERVAL:-60}"
-      CONFIG_AUTH_HEADER: "${CONFIG_AUTH_HEADER:-}"
+      SERVER_IMAGE: "${SERVER_IMAGE:?Set SERVER_IMAGE to an exact version tag}"
+      BASE_ASSETS_TAG: "${BASE_ASSETS_TAG:-}"
+      WEB_TAG: "${WEB_TAG:-}"
+      BASE_ASSETS_REPO: "${BASE_ASSETS_REPO:-}"
+      WEB_REPO: "${WEB_REPO:-}"
+      BASE_ASSETS_FROM_DIR: "${BASE_ASSETS_FROM_DIR:-}"
+      WEB_FROM_DIR: "${WEB_FROM_DIR:-}"
+      GITHUB_TOKEN: "${GITHUB_TOKEN:-}"
+      NPPS4_CONFIG: /config/config.toml
       NPPS_KEY_PASSWORD: "${NPPS_KEY_PASSWORD:-}"
     volumes:
-      - ./docker/entrypoint-config-watcher.sh:/usr/local/bin/entrypoint-config-watcher.sh:ro
-      - ./config:/config
+      - ./docker/entrypoint-assets-init.py:/deploy/entrypoint-assets-init.py:ro
+      - ./config:/config:ro
       - ./keys:/keys:ro
       - ./runtime:/runtime
-    healthcheck:
-      test: ["CMD-SHELL", "test -f /tmp/npps4-config-watcher-ready && test -f /config/config.toml"]
-      interval: 5s
-      timeout: 3s
-      retries: 3
-      start_period: 10m
+      - "${RELEASE_CACHE:-release_cache}:/srv/release-cache"
+      - "${OFFLINE_DIR:-./offline}:/srv/offline:ro"
 
   npps4:
-    image: "${SERVER_IMAGE:?Set SERVER_IMAGE in .env}"
+    image: "${SERVER_IMAGE:?Set SERVER_IMAGE to an exact version tag}"
     command: ["/usr/local/bin/entrypoint-server.sh"]
     restart: unless-stopped
     stop_grace_period: "${NPPS4_STOP_GRACE_PERIOD:-30s}"
     depends_on:
-      config-watcher:
-        condition: service_healthy
+      assets-init:
+        condition: service_completed_successfully
     environment:
       EVENT_STOP_FILE: /runtime/event-stops.json
       NPPS4_CONFIG: /config/config.toml
       NPPS4_WORKER: "${NPPS4_WORKER:-1}"
-      NPPS4_PORT: "${NPPS4_PORT:-51376}"
       NPPS_KEY_PASSWORD: "${NPPS_KEY_PASSWORD:-}"
       GRACEFUL_STOP_TIMEOUT: "${GRACEFUL_STOP_TIMEOUT:-15}"
     volumes:
       - ./docker/entrypoint-server.sh:/usr/local/bin/entrypoint-server.sh:ro
+      - ./docker/health-gate.py:/usr/local/bin/health-gate.py:ro
       - ./config:/config:ro
       - ./data:/app/data
       - ./keys:/keys:ro
       - ./runtime:/runtime:ro
-      - game_assets:/srv/game-assets:ro
+      - "${RELEASE_CACHE:-release_cache}:/srv/release-cache:ro"
     ports:
-      - "${NPPS4_BIND_HOST:-127.0.0.1}:${NPPS4_HOST_PORT:-51376}:${NPPS4_PORT:-51376}"
+      - "${NPPS4_BIND_HOST:-127.0.0.1}:${NPPS4_HOST_PORT:-51376}:51376"
     healthcheck:
-      test: ["CMD-SHELL", "curl -q --fail --silent --max-time 3 --output /dev/null http://127.0.0.1:$$NPPS4_PORT/server_info.json"]
+      test: ["CMD-SHELL", "curl -q --fail --silent --max-time 3 --output /dev/null http://127.0.0.1:51378/ready"]
       interval: 5s
       timeout: 4s
       retries: 3
       start_period: 2m
 
   admin-api:
-    image: "${SERVER_IMAGE:?Set SERVER_IMAGE in .env}"
+    image: "${SERVER_IMAGE:?Set SERVER_IMAGE to an exact version tag}"
     command: ["/usr/local/bin/entrypoint-admin-api.sh"]
     restart: unless-stopped
     stop_grace_period: "${NPPS4_STOP_GRACE_PERIOD:-30s}"
     network_mode: "service:npps4"
     depends_on:
-      config-watcher:
-        condition: service_healthy
+      assets-init:
+        condition: service_completed_successfully
       npps4:
         condition: service_started
-        restart: true
     environment:
       EVENT_STOP_FILE: /runtime/event-stops.json
       NPPS4_CONFIG: /config/config.toml
       NPPS4_CONFIG_ADMIN_API_HOST: "0.0.0.0"
       NPPS4_CONFIG_ADMIN_API_PORT: "${ADMIN_API_PORT:-51377}"
       ADMIN_API_PORT: "${ADMIN_API_PORT:-51377}"
-      STATIC_ASSETS_GITHUB_TOKEN: "${STATIC_ASSETS_GITHUB_TOKEN:-}"
       NPPS_KEY_PASSWORD: "${NPPS_KEY_PASSWORD:-}"
       GRACEFUL_STOP_TIMEOUT: "${GRACEFUL_STOP_TIMEOUT:-15}"
     volumes:
@@ -88,8 +89,8 @@ services:
       - ./config:/config:ro
       - ./data:/app/data
       - ./keys:/keys:ro
-      - ./runtime:/runtime:rw
-      - game_assets:/srv/game-assets:ro
+      - ./runtime:/runtime
+      - "${RELEASE_CACHE:-release_cache}:/srv/release-cache:ro"
     healthcheck:
       test: ["CMD-SHELL", "curl -q --fail --silent --max-time 3 --output /dev/null http://127.0.0.1:$$ADMIN_API_PORT/api/v1/health"]
       interval: 5s
@@ -97,90 +98,28 @@ services:
       retries: 3
       start_period: 2m
 
-  image-updater:
-    build:
-      context: ./docker
-      dockerfile: ../Dockerfile.image-updater
-      args: *proxy-env
-    restart: unless-stopped
-    depends_on:
-      config-watcher:
-        condition: service_healthy
-      npps4:
-        condition: service_started
-      admin-api:
-        condition: service_started
-    environment:
-      <<: *proxy-env
-      SERVER_IMAGE: "${SERVER_IMAGE:?Set SERVER_IMAGE in .env}"
-      IMAGE_POLL_INTERVAL: "${IMAGE_POLL_INTERVAL:-120}"
-      CONFIG_URL: "${CONFIG_URL:?Set CONFIG_URL in .env}"
-      NPPS_KEY_PASSWORD: "${NPPS_KEY_PASSWORD:-}"
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-      - .:/deploy:ro
-      - ./runtime:/runtime
-
-  web-watcher:
-    build:
-      context: ./docker
-      dockerfile: ../Dockerfile.web-watcher
-      args: *proxy-env
-    restart: unless-stopped
-    environment:
-      <<: *proxy-env
-      WEB_MANIFEST_URL: "${WEB_MANIFEST_URL:?Set WEB_MANIFEST_URL in .env}"
-      WEB_ARCHIVE_URL: "${WEB_ARCHIVE_URL:-}"
-      WEB_POLL_INTERVAL: "${WEB_POLL_INTERVAL:-120}"
-      WEB_AUTH_HEADER: "${WEB_AUTH_HEADER:-}"
-    volumes:
-      - web_dist:/srv/web-dist
-      - ./runtime:/runtime
-    healthcheck:
-      test: ["CMD-SHELL", "test -f /tmp/npps4-web-watcher-ready && test -s /srv/web-dist/current/index.html"]
-      interval: 5s
-      timeout: 3s
-      retries: 3
-      start_period: 10m
-
-  assets-watcher:
-    build:
-      context: ./docker
-      dockerfile: ../Dockerfile.assets-watcher
-      args: *proxy-env
-    restart: unless-stopped
-    environment:
-      <<: *proxy-env
-      EVENT_HEALTH_URL: "http://npps4:${NPPS4_PORT:-51376}/event-health"
-      STATIC_ASSETS_MANIFEST_URL: "${STATIC_ASSETS_MANIFEST_URL:-}"
-      STATIC_ASSETS_POLL_INTERVAL: "${STATIC_ASSETS_POLL_INTERVAL:-60}"
-      STATIC_ASSETS_TOKEN: "${STATIC_ASSETS_TOKEN:-}"
-      STATIC_ASSETS_SYNC_TRIGGER: "${STATIC_ASSETS_SYNC_TRIGGER:-/runtime/assets-sync.trigger}"
-    volumes:
-      - game_assets:/srv/game-assets
-      - ./runtime:/runtime:rw
-
   caddy:
     image: caddy:2-alpine
+    user: "0:0"
     restart: unless-stopped
     depends_on:
+      assets-init:
+        condition: service_completed_successfully
       npps4:
         condition: service_healthy
       admin-api:
-        condition: service_started
-      web-watcher:
         condition: service_started
     environment:
       CADDY_PORT: "${CADDY_PORT:-8080}"
       CADDY_TUNNEL_PORT: "${CADDY_TUNNEL_PORT:-8081}"
-      NPPS4_PORT: "${NPPS4_PORT:-51376}"
       ADMIN_API_PORT: "${ADMIN_API_PORT:-51377}"
     volumes:
       - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
-      - web_dist:/srv/web-dist:ro
-      - game_assets:/srv/game-assets:ro
+      - ./runtime:/srv/runtime:ro
+      - ./runtime/compiled:/srv/compiled:ro
+      - "${RELEASE_CACHE:-release_cache}:/srv/release-cache:ro"
     ports:
-      - "127.0.0.1:8090:8080"
+      - "127.0.0.1:8090:${CADDY_PORT:-8080}"
       - "${CADDY_BIND_HOST:-127.0.0.1}:${CADDY_HOST_PORT:-8080}:${CADDY_PORT:-8080}"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO /dev/null http://127.0.0.1:$$CADDY_PORT/__caddy_health"]
@@ -189,6 +128,7 @@ services:
       retries: 3
 
   tunnel:
+    image: npps4-tunnel:local
     build:
       context: ./docker
       dockerfile: ../Dockerfile.tunnel
@@ -205,5 +145,4 @@ services:
       - ./runtime:/runtime
 
 volumes:
-  game_assets:
-  web_dist:
+  release_cache:

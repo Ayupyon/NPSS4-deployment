@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ -z ${NPPS_KEY_PASSWORD:-} ]]; then
+    unset NPPS_KEY_PASSWORD
+fi
+
 graceful_timeout=${GRACEFUL_STOP_TIMEOUT:-15}
 admin_port=${ADMIN_API_PORT-51377}
 trusted_forwarders=127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
@@ -21,7 +25,7 @@ trap 'shutdown_signal=TERM' TERM
 trap 'shutdown_signal=INT' INT
 
 read_token() {
-    cat "$token_file" 2>/dev/null || :
+    head -n 1 "$token_file" 2>/dev/null || :
 }
 
 pause() {

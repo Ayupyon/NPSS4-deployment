@@ -1,0 +1,8 @@
+*.sh text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+Caddyfile text eol=lf
+*.ps1 text eol=lf
+*.toml text eol=lf
+.env.example text eol=lf
+.gitignore text eol=lf

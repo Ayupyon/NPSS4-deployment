@@ -4,3 +4,5 @@
 /config/
 /runtime/
 __pycache__/
+/cache/
+/offline/

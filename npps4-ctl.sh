@@ -9,16 +9,16 @@ usage() {
     cat <<'USAGE'
 Usage: npps4-ctl.sh [--no-sudo] <command> [options]
 
-  start [--use-temporary-url] [--config-url URL] [--build]
+  start [--use-temporary-url]
   stop
   restart [--use-temporary-url]
+  reload
   status
   url
-  logs [npps4|admin-api|config-watcher|image-updater|web-watcher|caddy|tunnel] [-f|--follow]
+  logs [npps4|admin-api|assets-init|caddy|tunnel] [-f|--follow]
 
 Docker commands use sudo by default. Pass --no-sudo before or after the command to disable it.
-Start and restart always pull service images and build with updated base images.
---build is accepted for compatibility; building is already enabled by default.
+Start and restart pull missing images and initialize releases before starting consumers.
 USAGE
 }
 
@@ -36,10 +36,8 @@ usage_error() {
 docker_cli() {
     if [[ $use_sudo == false ]]; then
         docker "$@"
-    elif [[ -n ${CONFIG_URL+x} ]]; then
-        sudo --preserve-env=CONFIG_URL docker "$@"
     else
-        sudo docker "$@"
+        sudo --preserve-env=SERVER_IMAGE,BASE_ASSETS_TAG,WEB_TAG,BASE_ASSETS_REPO,WEB_REPO,BASE_ASSETS_FROM_DIR,WEB_FROM_DIR,RELEASE_CACHE,OFFLINE_DIR,GITHUB_TOKEN,NPPS_KEY_PASSWORD,HTTP_PROXY,HTTPS_PROXY,ALL_PROXY,NO_PROXY docker "$@"
     fi
 }
 
@@ -65,7 +63,7 @@ require_compose() {
 }
 
 require_env() {
-    [[ -f .env ]] || die 'Create .env from .env.example and set SERVER_IMAGE, CONFIG_URL, and WEB_MANIFEST_URL.'
+    [[ -f .env ]] || die 'Create .env from .env.example and select compatible versions and release inputs.'
 }
 
 read_url() {
@@ -126,43 +124,50 @@ stop_stack() {
     rm -f -- "$url_file"
 }
 
-prepare_images() {
-    printf '[npps4-ctl] Pulling service images...\n'
-    active_compose pull --policy always --ignore-buildable
-    printf '[npps4-ctl] Building auxiliary images with updated base images...\n'
-    active_compose build --pull
-    if [[ -f config/config.toml ]]; then
-        printf '[npps4-ctl] Validating the candidate server image...\n'
-        active_compose run --rm --no-deps --pull never -T image-updater --validate-startup
-    fi
+preflight() {
+    require_env
+    active_compose config --quiet
+    mkdir -p data keys config runtime
+    active_compose run --rm --no-deps --pull never -T assets-init "${1:---validate-only}"
+}
+
+reload_config() {
+    preflight --validate-config-only
+    active_compose run --rm --no-deps --pull never -T assets-init --reload
+    printf '[npps4-ctl] Local configuration reload requested.\n'
 }
 
 start_stack() {
-    local restart_requested=${1:-false}
-    local timeout previous_container current_container expected_container=''
+    local timeout previous_container='' current_container expected_container=''
     require_env
-    active_compose config --quiet
     if [[ $temporary_url == true ]]; then
         timeout=$(tunnel_ready_timeout) || return 1
+        previous_container=$(compose --profile temp-tunnel ps --status running --quiet tunnel) || return 1
     fi
-    mkdir -p data keys config runtime
-    prepare_images
+    active_compose pull --policy missing assets-init
+    preflight
+    active_compose pull --policy missing caddy
+    if [[ $temporary_url == true ]] && ! docker_cli image inspect npps4-tunnel:local >/dev/null 2>&1; then
+        compose --profile temp-tunnel build tunnel
+    fi
 
-    if [[ $restart_requested == true ]]; then
-        stop_stack
+    # Both trees activate separately. Stop every consumer before either changes.
+    # Keep a running tunnel and its public URL intact through the cutover.
+    compose --profile temp-tunnel stop caddy admin-api npps4
+    if ! active_compose run --rm --no-deps --pull never -T assets-init; then
+        die 'Release initialization failed; consumers remain stopped. Select a compatible pair and retry.'
+    fi
+    if ! active_compose up -d --no-deps --no-build --pull never --wait --wait-timeout 180 npps4 ||
+       ! active_compose up -d --no-deps --force-recreate --no-build --pull never --wait --wait-timeout 180 admin-api ||
+       ! active_compose up -d --no-deps --no-build --pull never --wait --wait-timeout 180 caddy; then
+        compose --profile temp-tunnel stop caddy admin-api npps4 || :
+        die 'A service did not become ready; consumers were stopped. Inspect their logs before retrying.'
     fi
     if [[ $temporary_url == true ]]; then
-        previous_container=$(compose --profile temp-tunnel ps --status running --quiet tunnel) || return 1
         if [[ -z $previous_container ]]; then
             rm -f -- "$url_file"
         fi
-    else
-        compose --profile temp-tunnel stop tunnel
-        rm -f -- "$url_file"
-    fi
-
-    active_compose up -d --no-build --pull never
-    if [[ $temporary_url == true ]]; then
+        compose --profile temp-tunnel up -d --no-deps --no-build --pull never tunnel
         current_container=$(compose --profile temp-tunnel ps --all --quiet tunnel) || return 1
         [[ -n $current_container ]] || die 'The tunnel container is missing. Run npps4-ctl.sh logs tunnel.'
         if [[ -n $previous_container && $current_container != "$previous_container" ]]; then
@@ -181,7 +186,7 @@ done
 command=${1:-}
 case $command in
     -h|--help|help) usage; exit 0 ;;
-    start|stop|restart|status|url|logs) shift ;;
+    start|stop|restart|reload|status|url|logs) shift ;;
     *) usage_error 'Specify a valid command.' ;;
 esac
 
@@ -192,14 +197,8 @@ while (( $# > 0 )); do
     case "$command:$1" in
         *:--no-sudo) use_sudo=false ;;
         start:--use-temporary-url|restart:--use-temporary-url) temporary_url=true ;;
-        start:--build) : ;; # Compatibility flag: every start now builds images.
-        start:--config-url)
-            [[ $# -ge 2 && -n $2 && $2 != -* ]] || usage_error "$1 requires a value."
-            export CONFIG_URL="$2"
-            shift
-            ;;
         logs:-f|logs:--follow) follow=true ;;
-        logs:npps4|logs:admin-api|logs:config-watcher|logs:image-updater|logs:web-watcher|logs:caddy|logs:tunnel)
+        logs:npps4|logs:admin-api|logs:assets-init|logs:caddy|logs:tunnel)
             [[ -z $service ]] || usage_error 'Specify at most one service for logs.'
             service=$1
             ;;
@@ -217,15 +216,11 @@ require_compose
 case $command in
     start) start_stack ;;
     stop) stop_stack ;;
-    restart) start_stack true ;;
+    restart) start_stack ;;
+    reload) reload_config ;;
     status)
         compose --profile temp-tunnel ps -a
-        show_status 'Server image revision' runtime/server-image-revision.txt
-        show_status 'Image update status' runtime/image-update-status.json
-        show_status 'Config updated' runtime/config-updated.txt
-        show_status 'Config update status' runtime/config-status.json
-        show_status 'Web revision' runtime/web-revision.txt
-        show_status 'Web deploy status' runtime/web-deploy-status.json
+        show_status 'Apply status' runtime/compiled/apply-status.json
         if url=$(read_url); then
             printf 'Temporary public URL: %s\nAdmin URL: %s/admin/\n' "$url" "$url"
         fi

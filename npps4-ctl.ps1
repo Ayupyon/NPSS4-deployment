@@ -5,15 +5,14 @@ $PSNativeCommandUseErrorActionPreference = $false
 function Show-Usage {
     @'
 Usage: npps4-ctl.ps1 start [-UseTemporaryUrl|--use-temporary-url]
-                          [-ConfigUrl|--config-url URL] [-Build|--build]
        npps4-ctl.ps1 stop
        npps4-ctl.ps1 restart [-UseTemporaryUrl|--use-temporary-url]
+       npps4-ctl.ps1 reload
        npps4-ctl.ps1 status
        npps4-ctl.ps1 url
-       npps4-ctl.ps1 logs [npps4|admin-api|config-watcher|image-updater|web-watcher|caddy|tunnel] [-Follow|-f|--follow]
+       npps4-ctl.ps1 logs [npps4|admin-api|assets-init|caddy|tunnel] [-Follow|-f|--follow]
 
-Start and restart always pull service images and build with updated base images.
--Build/--build is accepted for compatibility; building is already enabled by default.
+Start and restart pull missing images and initialize releases before starting consumers.
 '@
 }
 
@@ -34,7 +33,7 @@ function Invoke-ActiveCompose {
 
 function Assert-EnvFile {
     if (-not (Test-Path -LiteralPath '.env' -PathType Leaf)) {
-        throw 'Create .env from .env.example and set SERVER_IMAGE, CONFIG_URL, and WEB_MANIFEST_URL.'
+        throw 'Create .env from .env.example and select compatible versions and release inputs.'
     }
 }
 
@@ -129,43 +128,54 @@ function Stop-Stack {
     Clear-TunnelUrl
 }
 
-function Prepare-Images {
-    '[npps4-ctl] Pulling service images...'
-    Invoke-ActiveCompose pull --policy always --ignore-buildable
-    '[npps4-ctl] Building auxiliary images with updated base images...'
-    Invoke-ActiveCompose build --pull
-    if (Test-Path -LiteralPath 'config/config.toml' -PathType Leaf) {
-        '[npps4-ctl] Validating the candidate server image...'
-        Invoke-ActiveCompose run --rm --no-deps --pull never -T image-updater --validate-startup
-    }
-}
-
-function Start-Stack([bool]$RestartRequested = $false) {
+function Invoke-Preflight([string]$ValidationMode = '--validate-only') {
     Assert-EnvFile
     Invoke-ActiveCompose config --quiet
-    if ($temporaryUrl) {
-        $timeout = Get-TunnelReadyTimeout
-    }
     foreach ($directory in 'data', 'keys', 'config', 'runtime') {
         [void][IO.Directory]::CreateDirectory((Join-Path $PSScriptRoot $directory))
     }
-    Prepare-Images
+    Invoke-ActiveCompose run --rm --no-deps --pull never -T assets-init $ValidationMode
+}
 
-    if ($RestartRequested) {
-        Stop-Stack
+function Start-Stack {
+    Assert-EnvFile
+    $previousContainer = ''
+    if ($temporaryUrl) {
+        $timeout = Get-TunnelReadyTimeout
+        $previousContainer = Invoke-Compose --profile temp-tunnel ps --status running --quiet tunnel
+    }
+    Invoke-ActiveCompose pull --policy missing assets-init
+    Invoke-Preflight
+    Invoke-ActiveCompose pull --policy missing caddy
+    if ($temporaryUrl) {
+        & docker image inspect npps4-tunnel:local *> $null
+        if ($LASTEXITCODE -ne 0) {
+            Invoke-Compose --profile temp-tunnel build tunnel
+        }
+    }
+
+    # Each release tree activates separately. Stop consumers before initialization.
+    Invoke-Compose --profile temp-tunnel stop caddy admin-api npps4
+    try {
+        Invoke-ActiveCompose run --rm --no-deps --pull never -T assets-init
+    } catch {
+        throw 'Release initialization failed; consumers remain stopped. Select a compatible pair and retry.'
+    }
+    try {
+        Invoke-ActiveCompose up -d --no-deps --no-build --pull never --wait --wait-timeout 180 npps4
+        Invoke-ActiveCompose up -d --no-deps --force-recreate --no-build --pull never --wait --wait-timeout 180 admin-api
+        Invoke-ActiveCompose up -d --no-deps --no-build --pull never --wait --wait-timeout 180 caddy
+    } catch {
+        try {
+            Invoke-Compose --profile temp-tunnel stop caddy admin-api npps4
+        } catch { }
+        throw 'A service did not become ready; consumers were stopped. Inspect their logs before retrying.'
     }
     if ($temporaryUrl) {
-        $previousContainer = Invoke-Compose --profile temp-tunnel ps --status running --quiet tunnel
         if (-not $previousContainer) {
             Clear-TunnelUrl
         }
-    } else {
-        Invoke-Compose --profile temp-tunnel stop tunnel
-        Clear-TunnelUrl
-    }
-
-    Invoke-ActiveCompose up -d --no-build --pull never
-    if ($temporaryUrl) {
+        Invoke-Compose --profile temp-tunnel up -d --no-deps --no-build --pull never tunnel
         $currentContainer = Invoke-Compose --profile temp-tunnel ps --all --quiet tunnel
         if (-not $currentContainer) {
             throw 'The tunnel container is missing. Run npps4-ctl.ps1 logs tunnel.'
@@ -178,12 +188,18 @@ function Start-Stack([bool]$RestartRequested = $false) {
     }
 }
 
+function Invoke-Reload {
+    Invoke-Preflight '--validate-config-only'
+    Invoke-ActiveCompose run --rm --no-deps --pull never -T assets-init --reload
+    '[npps4-ctl] Local configuration reload requested.'
+}
+
 $command = $args[0]
 if ($command -in @('-h', '--help', 'help')) {
     Show-Usage
     exit 0
 }
-if ($command -cnotin @('start', 'stop', 'restart', 'status', 'url', 'logs')) {
+if ($command -cnotin @('start', 'stop', 'restart', 'reload', 'status', 'url', 'logs')) {
     [Console]::Error.WriteLine('Specify a valid command.')
     [Console]::Error.WriteLine((Show-Usage))
     exit 2
@@ -199,16 +215,8 @@ try {
         $argument = $args[$index]
         switch -Regex ("$command/$argument") {
             '^(start|restart)/(-UseTemporaryUrl|--use-temporary-url)$' { $temporaryUrl = $true }
-            '^start/(-Build|--build)$' { } # Compatibility flag: every start now builds images.
-            '^start/(-ConfigUrl|--config-url)$' {
-                $index++
-                if ($index -ge $args.Count -or -not $args[$index] -or $args[$index] -like '-*') {
-                    throw "$argument requires a value."
-                }
-                $overrides['CONFIG_URL'] = $args[$index]
-            }
             '^logs/(-Follow|--follow|-f)$' { $followLogs = $true }
-            '^logs/(npps4|admin-api|config-watcher|image-updater|web-watcher|caddy|tunnel)$' {
+            '^logs/(npps4|admin-api|assets-init|caddy|tunnel)$' {
                 if ($service) {
                     throw 'Specify at most one service for logs.'
                 }
@@ -244,15 +252,11 @@ try {
     switch ($command) {
         'start' { Start-Stack }
         'stop' { Stop-Stack }
-        'restart' { Start-Stack -RestartRequested $true }
+        'restart' { Start-Stack }
+        'reload' { Invoke-Reload }
         'status' {
             Invoke-Compose --profile temp-tunnel ps -a
-            Show-StatusFile 'Server image revision' 'runtime/server-image-revision.txt'
-            Show-StatusFile 'Image update status' 'runtime/image-update-status.json'
-            Show-StatusFile 'Config updated' 'runtime/config-updated.txt'
-            Show-StatusFile 'Config update status' 'runtime/config-status.json'
-            Show-StatusFile 'Web revision' 'runtime/web-revision.txt'
-            Show-StatusFile 'Web deploy status' 'runtime/web-deploy-status.json'
+            Show-StatusFile 'Apply status' 'runtime/compiled/apply-status.json'
             $publicUrl = Get-TunnelUrl
             if ($publicUrl) {
                 "Temporary public URL: $publicUrl"
