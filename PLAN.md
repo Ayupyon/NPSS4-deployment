@@ -8,7 +8,7 @@
 
 1. [Bash](npps4-ctl.sh) 和 [PowerShell](npps4-ctl.ps1) 先确认可用的 Compose 配置及所需镜像。`--validate-only` 核对三项版本、两种发布来源、本地 TOML 和密钥。`--validate-config-only` 用于重载前检查，不依赖发布源可达性。密钥须位于 `/keys` 内，且与默认密钥不同。随后运行 `python -m npps4.static_assets.fetch --validate-config /config/config.toml`。
 2. 切换前停止三个常驻服务。游戏容器运行期间持有 `/runtime/deployment.lock` 共享锁。安装需独占该锁，并创建 `/runtime/release-in-progress`。标记存在时游戏入口拒绝启动，仍在运行的 Caddy 对 `/admin/*` 和 `/game-assets/*` 返回 503。
-3. 分别执行 `resources` 与 `web`，每项均传入精确标签、目标目录、`--keep 2` 和 `--repo <slug>` 或 `--from-dir`。校验摘要及包结构后各自激活。两个目录分别切换，不保证跨目录原子性。两项都成功后才写入重启令牌并移除标记。
+3. 对 `base-assets` 与 `web` 分别执行三层解析：若 `releases/<tag>` 已存在且通过结构、清单、预览分片文件与 SQLite `quick_check` 校验，则在 `.fetch.lock` 下直接原子激活 `current` 并保留 `.previous-1`；否则若 `/srv/release-cache/offline/<tree>` 为非空目录，则调用 `fetch --from-dir`；否则仅在 `ALLOW_ONLINE_INSTALL=true` 时调用 `fetch --repo`（留空 `*_REPO` 时回退官方默认仓库）。每次 `fetch` 均传入精确标签、目标目录和 `--keep 2`。两棵树分别切换，不保证跨目录原子性。两项都就绪后才写入重启令牌并移除标记。
 4. 控制脚本依次等待游戏服、强制重建的 Admin API 和 Caddy 就绪。管理接口使用 `network_mode: service:npps4`，重建后加入当前游戏容器的网络。可选隧道通过独立端口连接 Caddy，隧道可用性与应用健康状态分别检查。
 
 ## 文件与进程边界
@@ -16,7 +16,7 @@
 | 容器路径 | 读写约定 |
 | --- | --- |
 | `/config/config.toml`、`/keys/` | 来自本地目录，初始化和两个后端只读。 |
-| `/srv/release-cache` | 命名卷或宿主机目录。初始化可写，两个后端及网关只读。整体挂载以保留指向 `releases/` 的相对链接。 |
+| `/srv/release-cache` | 来自 `STATIC_ASSETS_DIR`（默认命名卷 `release_cache` 或宿主机目录）。初始化可写，两个后端及网关只读。整体挂载以保留指向 `releases/` 的相对链接，并可选承载 `offline/` 离线目录。 |
 | `/app/data` | 两个后端共享。保存玩家数据、本地覆盖库及下载后端所需主数据。覆盖库包含结构化记录、源素材与默认 10 份应用快照。 |
 | `/runtime/compiled` | Admin API 编译和维护当前代、上一代、暂存预览和应用状态。游戏服只读。网关以 `/srv/compiled` 只读挂载。 |
 | `/runtime/restart.token` | 初始化与编译器通过 `compiled/.apply.lock` 协调写入。第一行为配置标识，第二行为 `assets-revision=` 加编译代号。 |
@@ -28,7 +28,7 @@
 
 ## 网关
 
-[路由规则](docker/Caddyfile) 在 `CADDY_PORT` 和 `CADDY_TUNNEL_PORT` 共用。`/__caddy_health` 仅限容器回环访问。`/admin/` 使用前端当前版本，缺失的 `/admin/assets/*` 文件返回 404，普通页面路径未命中文件时回退到 `index.html` 并返回 200。`/api/` 和其余游戏请求分别转发到对应后端。
+[路由规则](docker/Caddyfile) 在 `CADDY_PORT` 和 `CADDY_TUNNEL_PORT` 共用。对外仅通过 `CADDY_BIND_HOST:CADDY_HOST_PORT` 暴露单个入口端口，`/__caddy_health` 仅限容器回环访问。`/admin/` 使用前端当前版本，缺失的 `/admin/assets/*` 文件返回 404，普通页面路径未命中文件时回退到 `index.html` 并返回 200。`/api/` 和其余游戏请求分别转发到对应后端。
 
 `/game-assets/` 仅放行社员与道具的公开 PNG、歌曲图片和音频、客户端 ZIP，以及活动客户端 ZIP、TEXB、IMAG 文件。依次从 `/srv/compiled/current`、`/srv/compiled/.previous-1`、`/srv/release-cache/base-assets/current` 取文件。缺失或不允许的路径返回 404，不能借此读取原始数据库、清单、谱面和历史目录。
 
@@ -38,7 +38,7 @@
 
 ```bash
 docker compose config --quiet
-RELEASE_CACHE=./cache docker compose --profile temp-tunnel config --quiet
+STATIC_ASSETS_DIR=./assets docker compose --profile temp-tunnel config --quiet
 bash -n npps4-ctl.sh
 for file in docker/*.sh; do bash -n "$file" || exit 1; done
 python -m unittest discover -s tests -v

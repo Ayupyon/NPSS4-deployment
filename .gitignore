@@ -5,4 +5,5 @@
 /runtime/
 __pycache__/
 /cache/
+/assets/
 /offline/

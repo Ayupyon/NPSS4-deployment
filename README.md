@@ -15,13 +15,13 @@
 首次安装在空目录结构下复制样例。已有同名文件时请先比对，避免覆盖。
 
 ```bash
-mkdir -p config keys data runtime offline
+mkdir -p config keys data runtime
 cp .env.example .env
 cp config.sample.toml config/config.toml
 ```
 
 ```powershell
-New-Item -ItemType Directory -Path config,keys,data,runtime,offline -Force
+New-Item -ItemType Directory -Path config,keys,data,runtime -Force
 Copy-Item .env.example .env
 Copy-Item config.sample.toml config/config.toml
 ```
@@ -35,11 +35,15 @@ Copy-Item config.sample.toml config/config.toml
 | `SERVER_IMAGE` | 完整服务端镜像引用，须以 `:vX.Y.Z` 结尾，支持本地覆盖、初始化命令和所需活动修正。私有镜像需要在执行 Docker 的账户下先登录镜像仓库。 |
 | `BASE_ASSETS_TAG` | `NPPS4-base-assets` 的 `vX.Y.Z-resources`，样例为 `v59.4.0-resources`。客户端构建包不能用作游戏服基线。 |
 | `WEB_TAG` | 与所选 Admin API 兼容的 `web-management` 发布标签 `vX.Y.Z`，构建路径须为 `/admin/`。 |
-| `BASE_ASSETS_REPO`、`WEB_REPO` | 联网获取时分别填对应仓库的完整两段式标识，即服务端命令 `--repo <slug>` 接受的值。使用离线输入的那一项可以留空。 |
+| `STATIC_ASSETS_DIR` | 默认 `release_cache`（Docker 命名卷），也可改为支持 POSIX 文件锁、符号链接和硬链接的宿主机目录（如 `./assets`）。挂载到 `/srv/release-cache`，同时承载运行缓存与约定离线目录。 |
+| `ALLOW_ONLINE_INSTALL` | 默认 `true`。目标版本既未在缓存中完整安装、也未在 `offline/` 下提供离线包时，是否允许联网下载。设为 `false` 时缺失即直接报错。 |
+| `BASE_ASSETS_REPO`、`WEB_REPO` | 可选的 GitHub 仓库标识（`owner/repo`），仅在 `ALLOW_ONLINE_INSTALL=true` 且需要联网下载时生效；留空分别默认使用 `Ayupyon/NPPS4-base-assets` 和 `Ayupyon/NPPS4-web-management-frontend`。 |
 | `GITHUB_TOKEN` | 可选的发布附件读取凭据，仅传给 `assets-init`。镜像仓库登录另行处理。 |
+| `CADDY_BIND_HOST`、`CADDY_HOST_PORT` | 唯一对外暴露的网关绑定地址与端口，默认 `127.0.0.1` 和 `8080`。 |
+| `NPPS4_WORKER`、`NPPS_KEY_PASSWORD` | 游戏服 worker 数（默认 `1`）与可选的 RSA 私钥口令。 |
 | `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` | 按需配置发布包下载与隧道的代理，保留本机和容器内服务的直连例外。Docker 引擎拉取镜像的代理单独配置。 |
 
-三个数字段除单个零外均不得有前导零。不要使用滚动标签、分支、预发布后缀或镜像摘要替代精确标签。保存已验证的版本组合及其原始附件，以便恢复。
+三个数字段除单个零外均不得有前导零。不要使用滚动标签、分支、预发布后缀或镜像摘要替代精确标签。保存已验证的版本组合及其原始附件，以便恢复。内部端口（`ADMIN_API_PORT`、`CADDY_PORT`、`CADDY_TUNNEL_PORT`）、优雅退出超时（`GRACEFUL_STOP_TIMEOUT`、`NPPS4_STOP_GRACE_PERIOD`）以及隧道参数（`TUNNEL_READY_TIMEOUT`、`CLOUDFLARED_PROTOCOL`）已保留默认值，仅在特殊排障时按需写入 `.env` 覆盖。
 
 ### 配置、私钥与主数据
 
@@ -50,16 +54,17 @@ Copy-Item config.sample.toml config/config.toml
 
 ## 缓存与离线预检
 
-`RELEASE_CACHE=release_cache` 使用默认命名卷。需要在宿主机检查文件时改用 `RELEASE_CACHE=./cache`，在支持 POSIX 文件锁、符号链接和硬链接的文件系统上运行。`runtime/` 也需要支持文件锁和符号链接。两种模式都把缓存父目录挂到 `/srv/release-cache`，仅初始化容器可写。切换挂载方式时需重新初始化。
+`STATIC_ASSETS_DIR=release_cache` 使用默认命名卷。需要在宿主机检查文件或放置离线包时，改用 `STATIC_ASSETS_DIR=./assets`，并在支持 POSIX 文件锁、符号链接和硬链接的文件系统上运行。`runtime/` 同样需要支持文件锁和符号链接。两种模式都挂载到 `/srv/release-cache`，仅初始化容器可写。切换挂载方式时需重新初始化。
 
 - `base-assets/` 和 `web/` 各自保存 `releases/`、`current` 和有历史时的 `.previous-1`。每棵树保留两个版本。相同 SHA-256 的**解压后预览 WebP 文件**在同一文件系统中复用硬链接，跨设备时可回退复制。分片 ZIP 只是传输格式。
-- 联网安装时留空两个 `*_FROM_DIR`。离线安装时将完整资源附件放入 `offline/base-assets/`，包括 `SHA256SUMS`、`manifest.json`、四个模块包和全部预览分片。将 `web-management-dist.zip`、`manifest.json` 和 `SHA256SUMS` 放入 `offline/web/`。前端必须只有一个 ZIP，根目录有 `index.html`，摘要文件覆盖 ZIP 和清单。
-- `OFFLINE_DIR` 是宿主机路径，另两项是**容器中的绝对路径**。可分别选用本地或联网来源。前端也可指定 ZIP 的容器路径，仍需保留同目录的清单和校验文件。即使离线也要填写匹配版本的标签。
+- 初始化会按以下顺序自动解析每一棵发布树（即使离线也要填写匹配版本的标签）：
+  1. **复用已安装版本**：若 `releases/<TAG>` 已存在且通过完整性校验（无内部符号链接、清单版本匹配、预览分片文件齐全、SQLite `quick_check` 通过），直接激活 `current` 并跳过下载/解压。
+  2. **离线包安装**：否则检查 `<STATIC_ASSETS_DIR>/offline/base-assets/` 或 `<STATIC_ASSETS_DIR>/offline/web/` 是否为非空目录，若是则通过 `--from-dir` 校验并安装。基线离线目录需包含 `SHA256SUMS`、`manifest.json`、四个模块包和全部预览分片；前端离线目录需包含单个 `web-management-dist.zip`（根目录有 `index.html`）、`manifest.json` 和 `SHA256SUMS`。
+  3. **在线下载**：若前两者均未命中，仅在 `ALLOW_ONLINE_INSTALL=true` 时联网拉取（未填 `*_REPO` 时使用默认官方仓库）；设为 `false` 则直接报错退出。
 
 ```dotenv
-OFFLINE_DIR=./offline
-BASE_ASSETS_FROM_DIR=/srv/offline/base-assets
-WEB_FROM_DIR=/srv/offline/web
+STATIC_ASSETS_DIR=./assets
+ALLOW_ONLINE_INSTALL=false
 ```
 
 在已具备 Docker 权限的终端执行以下只检查输入的命令。离线环境须预先备好所选服务端镜像和 `caddy:2-alpine`。预检检查版本格式、来源路径或仓库标识、本地配置和密钥，不会下载、验证附件内容或切换缓存。
@@ -84,7 +89,7 @@ docker compose run --rm --no-deps --pull never -T assets-init --validate-only
 | 安装版本并重启 | `./npps4-ctl.sh restart` | `.\npps4-ctl.ps1 restart` |
 | 停止整套服务和隧道 | `./npps4-ctl.sh stop` | `.\npps4-ctl.ps1 stop` |
 
-`start` 和 `restart` 都会拉取缺失的镜像，预检通过后停止 Caddy、Admin API 和游戏服，依次安装基线和前端，再按游戏服、Admin API、Caddy 的顺序启动并等待健康检查。每个服务最多等待 180 秒。即使镜像和标签未变化，重新初始化仍需要可用的发布来源。脚本用临时容器执行初始化，诊断时请保留终端输出。
+`start` 和 `restart` 都会拉取缺失的镜像，预检通过后停止 Caddy、Admin API 和游戏服，依次校验/激活或安装基线和前端，再按游戏服、Admin API、Caddy 的顺序启动并等待健康检查。每个服务最多等待 180 秒。若目标版本已在缓存中完整安装，重启会直接复用而无需再次联网或保留离线包；若需安装新版本或缓存缺失，则需在 `offline/` 提供离线包或启用 `ALLOW_ONLINE_INSTALL=true`。脚本用临时容器执行初始化，诊断时请保留终端输出。
 
 - 仅改本地 TOML 或密钥文件时使用 `reload`。脚本用本地镜像重新验证输入，更新 `runtime/restart.token` 第一行，保留第二行的编译版本。两个后端会重新加载。命令返回后再核实健康状态。改动 `.env`、镜像、挂载或发布标签时使用 `restart`。
 - 管理后台的「应用变更」会编译服务端暂存内容。涉及游戏玩法的变更通过令牌第二行触发游戏服优雅重载，Admin API 继续处理请求。仅 Global Apply 期间的游戏健康校验失败会触发编译器回退。`runtime/compiled/apply-status.json` 记录应用状态，`runtime/event-stops.json` 供两个后端共享。
@@ -92,7 +97,7 @@ docker compose run --rm --no-deps --pull never -T assets-init --validate-only
 
 ## 访问和验收
 
-默认访问本机 `127.0.0.1:8080`。`CADDY_BIND_HOST` 和 `CADDY_HOST_PORT` 控制常规映射，另有固定的 `127.0.0.1:8090` 映射，请避免端口冲突。直连游戏端口由 `NPPS4_BIND_HOST` 和 `NPPS4_HOST_PORT` 控制，默认 `127.0.0.1:51376`。
+默认仅通过 Caddy 暴露单个宿主机入口 `127.0.0.1:8080`，由 `CADDY_BIND_HOST` 和 `CADDY_HOST_PORT` 控制。`npps4` 和 `admin-api` 均仅在容器内网通信，不直接映射宿主机端口。
 
 1. 检查 `/server_info.json` 和 `/api/v1/health`。Caddy 将普通请求转到游戏服，`/api/` 转到共享游戏服网络的 Admin API（默认 `51377`）。
 2. 打开 `/admin/`，确认登录、页面刷新、覆盖版本和差异展示正常。入口文件来自 `/srv/release-cache/web/current`。普通页面路径未命中文件时回退到入口页并返回 200。升级后若旧页面请求的 `/admin/assets/*` 文件返回 404，请刷新入口页。
