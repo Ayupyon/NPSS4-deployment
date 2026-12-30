@@ -21,8 +21,7 @@ services:
       WEB_TAG: "${WEB_TAG:-}"
       BASE_ASSETS_REPO: "${BASE_ASSETS_REPO:-}"
       WEB_REPO: "${WEB_REPO:-}"
-      BASE_ASSETS_FROM_DIR: "${BASE_ASSETS_FROM_DIR:-}"
-      WEB_FROM_DIR: "${WEB_FROM_DIR:-}"
+      ALLOW_ONLINE_INSTALL: "${ALLOW_ONLINE_INSTALL:-true}"
       GITHUB_TOKEN: "${GITHUB_TOKEN:-}"
       NPPS4_CONFIG: /config/config.toml
       NPPS_KEY_PASSWORD: "${NPPS_KEY_PASSWORD:-}"
@@ -31,8 +30,7 @@ services:
       - ./config:/config:ro
       - ./keys:/keys:ro
       - ./runtime:/runtime
-      - "${RELEASE_CACHE:-release_cache}:/srv/release-cache"
-      - "${OFFLINE_DIR:-./offline}:/srv/offline:ro"
+      - "${STATIC_ASSETS_DIR:-release_cache}:/srv/release-cache"
 
   npps4:
     image: "${SERVER_IMAGE:?Set SERVER_IMAGE to an exact version tag}"
@@ -55,9 +53,7 @@ services:
       - ./data:/app/data
       - ./keys:/keys:ro
       - ./runtime:/runtime:ro
-      - "${RELEASE_CACHE:-release_cache}:/srv/release-cache:ro"
-    ports:
-      - "${NPPS4_BIND_HOST:-127.0.0.1}:${NPPS4_HOST_PORT:-51376}:51376"
+      - "${STATIC_ASSETS_DIR:-release_cache}:/srv/release-cache:ro"
     healthcheck:
       test: ["CMD-SHELL", "curl -q --fail --silent --max-time 3 --output /dev/null http://127.0.0.1:51378/ready"]
       interval: 5s
@@ -90,7 +86,7 @@ services:
       - ./data:/app/data
       - ./keys:/keys:ro
       - ./runtime:/runtime
-      - "${RELEASE_CACHE:-release_cache}:/srv/release-cache:ro"
+      - "${STATIC_ASSETS_DIR:-release_cache}:/srv/release-cache:ro"
     healthcheck:
       test: ["CMD-SHELL", "curl -q --fail --silent --max-time 3 --output /dev/null http://127.0.0.1:$$ADMIN_API_PORT/api/v1/health"]
       interval: 5s
@@ -117,9 +113,8 @@ services:
       - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
       - ./runtime:/srv/runtime:ro
       - ./runtime/compiled:/srv/compiled:ro
-      - "${RELEASE_CACHE:-release_cache}:/srv/release-cache:ro"
+      - "${STATIC_ASSETS_DIR:-release_cache}:/srv/release-cache:ro"
     ports:
-      - "127.0.0.1:8090:${CADDY_PORT:-8080}"
       - "${CADDY_BIND_HOST:-127.0.0.1}:${CADDY_HOST_PORT:-8080}:${CADDY_PORT:-8080}"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO /dev/null http://127.0.0.1:$$CADDY_PORT/__caddy_health"]

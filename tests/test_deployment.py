@@ -9,6 +9,7 @@ import pathlib
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -81,48 +82,113 @@ class ComposeEntrypointTest(unittest.TestCase):
         else:
             self.skipTest("Compose executable is not available")
 
-        environment = dict(
-            os.environ,
-            SERVER_IMAGE="registry.invalid/server:v1.2.3",
-            BASE_ASSETS_TAG="v59.4.0-resources",
-            WEB_TAG="v1.2.3",
-            BASE_ASSETS_REPO="",
-            WEB_REPO="",
-            BASE_ASSETS_FROM_DIR="",
-            WEB_FROM_DIR="",
-            RELEASE_CACHE="release_cache",
-            OFFLINE_DIR="./offline",
-            GITHUB_TOKEN="",
-        )
-        result = subprocess.run(
-            compose + ["-f", "docker-compose.yml", "config", "--format", "json"],
-            cwd=ROOT, env=environment, capture_output=True, text=True, encoding="utf-8", check=False,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        service = json.loads(result.stdout)["services"]["assets-init"]
-        self.assertEqual(service.get("entrypoint"), self.expected_entrypoint)
-        self.assertEqual(service.get("command"), [])
+        for label, extra in (
+            ("explicit", {
+                "BASE_ASSETS_REPO": "",
+                "WEB_REPO": "",
+                "STATIC_ASSETS_DIR": "release_cache",
+                "ALLOW_ONLINE_INSTALL": "false",
+                "GITHUB_TOKEN": "",
+            }),
+            ("minimal", {}),
+        ):
+            with self.subTest(case=label):
+                environment = {
+                    key: value
+                    for key, value in os.environ.items()
+                    if key not in (
+                        "BASE_ASSETS_REPO", "WEB_REPO", "STATIC_ASSETS_DIR",
+                        "ALLOW_ONLINE_INSTALL", "GITHUB_TOKEN",
+                        "CADDY_BIND_HOST", "CADDY_HOST_PORT", "CADDY_PORT",
+                    )
+                }
+                environment.update(
+                    SERVER_IMAGE="registry.invalid/server:v1.2.3",
+                    BASE_ASSETS_TAG="v59.4.0-resources",
+                    WEB_TAG="v1.2.3",
+                    **extra,
+                )
+                result = subprocess.run(
+                    compose + ["-f", "docker-compose.yml", "config", "--format", "json"],
+                    cwd=ROOT, env=environment, capture_output=True, text=True, encoding="utf-8", check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                rendered = json.loads(result.stdout)
+                services = rendered["services"]
+                init_service = services["assets-init"]
+                self.assertEqual(init_service.get("entrypoint"), self.expected_entrypoint)
+                self.assertEqual(init_service.get("command"), [])
+                targets = {vol["target"] for vol in init_service.get("volumes", [])}
+                self.assertIn("/srv/release-cache", targets)
+                self.assertNotIn("/srv/offline", targets)
+                self.assertFalse(services["npps4"].get("ports"))
+                caddy_ports = services["caddy"].get("ports", [])
+                self.assertEqual(len(caddy_ports), 1)
+                self.assertEqual(str(caddy_ports[0].get("published")), "8080")
+                self.assertEqual(int(caddy_ports[0].get("target")), 8080)
+                self.assertEqual(caddy_ports[0].get("host_ip"), "127.0.0.1")
+
+
+def _make_valid_base_release(tree_dir, tag):
+    release = tree_dir / "releases" / tag
+    release.mkdir(parents=True, exist_ok=True)
+    for filename in init.RESOURCE_DATABASES:
+        db_path = release / filename
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(db_path)) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS meta (id INTEGER PRIMARY KEY)")
+            db.commit()
+    preview_rel = "images/ab/" + "ab" * 32 + ".webp"
+    preview_path = release / "previews" / preview_rel
+    preview_path.parent.mkdir(parents=True, exist_ok=True)
+    preview_path.write_bytes(b"webp")
+    shards = [{"bundle": "previews-shard-000.zip", "size": 10, "sha256": "0" * 64, "files": [preview_rel]}]
+    (release / "previews" / "manifest.json").write_text(json.dumps({"shards": shards}), encoding="utf-8")
+    modules = {name: {"bundle": f"{name}-bundle.zip", "size": 10, "sha256": "0" * 64} for name in init.RESOURCE_MODULES}
+    modules["previews"]["shards"] = shards
+    (release / "manifest.json").write_text(
+        json.dumps({"schema_version": 2, "release_tag": tag, "modules": modules}),
+        encoding="utf-8",
+    )
+    return release
+
+
+def _make_valid_web_release(tree_dir, tag):
+    release = tree_dir / "releases" / tag
+    release.mkdir(parents=True, exist_ok=True)
+    (release / "index.html").write_text("<html></html>", encoding="utf-8")
+    return release
 
 
 class SelectionTest(unittest.TestCase):
     def setUp(self):
+        self.cache = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        patch = mock.patch.object(init, "CACHE", self.cache)
+        patch.start()
+        self.addCleanup(patch.stop)
         self.environment = {
             "SERVER_IMAGE": "registry.invalid/project/server:v1.2.3",
             "BASE_ASSETS_TAG": "v59.4.0-resources",
             "WEB_TAG": "v2.3.4",
-            "BASE_ASSETS_REPO": "sample/base",
-            "WEB_REPO": "sample/web",
+            "BASE_ASSETS_REPO": "",
+            "WEB_REPO": "",
+            "ALLOW_ONLINE_INSTALL": "true",
             "GITHUB_TOKEN": "private-secret",
         }
 
-    def test_remote_sources_and_exact_versions(self):
+    def test_remote_defaults_and_exact_versions(self):
         sources = init.validate_selection(self.environment)
+        self.assertEqual(sources["BASE_ASSETS"], ("--repo", "Ayupyon/NPPS4-base-assets"))
+        self.assertEqual(sources["WEB"], ("--repo", "Ayupyon/NPPS4-web-management-frontend"))
+        custom = dict(self.environment, BASE_ASSETS_REPO="sample/base", WEB_REPO="sample/web")
+        sources = init.validate_selection(custom)
         self.assertEqual(sources["BASE_ASSETS"], ("--repo", "sample/base"))
         self.assertEqual(sources["WEB"], ("--repo", "sample/web"))
         for name, values in {
             "SERVER_IMAGE": ("registry.invalid/server:latest", "registry.invalid/server:v1.2.3-rc1", "registry.invalid/server:master"),
             "BASE_ASSETS_TAG": ("v59.4.0", "v59.4.0-resources-extra", "latest"),
             "WEB_TAG": ("v2.3.4-rc1", "latest", "v2.03.4"),
+            "ALLOW_ONLINE_INSTALL": ("yes", "1", "invalid"),
         }.items():
             for value in values:
                 with self.subTest(name=name, value=value):
@@ -130,20 +196,68 @@ class SelectionTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         init.validate_selection(environment)
 
-    def test_both_offline_sources_are_checked_before_install(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            resources = pathlib.Path(temporary) / "resources"
-            web = pathlib.Path(temporary) / "web"
-            resources.mkdir()
-            web.mkdir()
-            environment = dict(self.environment, BASE_ASSETS_FROM_DIR=str(resources), WEB_FROM_DIR=str(web))
-            self.assertEqual(init.validate_selection(environment)["WEB"], ("--from-dir", str(web)))
-            web.rmdir()
-            with self.assertRaises(ValueError):
-                init.validate_selection(environment)
+    def test_offline_dir_resolution_and_empty_dir_handling(self):
+        base_offline = self.cache / "offline" / "base-assets"
+        web_offline = self.cache / "offline" / "web"
+        base_offline.mkdir(parents=True)
+        web_offline.mkdir(parents=True)
+        # Empty offline directories are treated as absent.
+        sources = init.validate_selection(self.environment)
+        self.assertEqual(sources["BASE_ASSETS"], ("--repo", "Ayupyon/NPPS4-base-assets"))
+        self.assertEqual(sources["WEB"], ("--repo", "Ayupyon/NPPS4-web-management-frontend"))
+        with self.assertRaisesRegex(ValueError, "ALLOW_ONLINE_INSTALL=true"):
+            init.validate_selection(dict(self.environment, ALLOW_ONLINE_INSTALL="false"))
+
+        (base_offline / "manifest.json").write_text("{}", encoding="utf-8")
+        (web_offline / "web-management-dist.zip").write_bytes(b"zip")
+        sources = init.validate_selection(dict(self.environment, ALLOW_ONLINE_INSTALL="false"))
+        self.assertEqual(sources["BASE_ASSETS"], ("--from-dir", str(base_offline)))
+        self.assertEqual(sources["WEB"], ("--from-dir", str(web_offline)))
+
+    def test_installed_releases_reused_when_online_disabled(self):
+        base_release = _make_valid_base_release(self.cache / "base-assets", "v59.4.0-resources")
+        web_release = _make_valid_web_release(self.cache / "web", "v2.3.4")
+        sources = init.validate_selection(dict(self.environment, ALLOW_ONLINE_INSTALL="false"))
+        self.assertEqual(sources["BASE_ASSETS"], ("installed", str(base_release.resolve())))
+        self.assertEqual(sources["WEB"], ("installed", str(web_release.resolve())))
+
+    def test_corrupted_installed_releases_fail_loudly(self):
+        for case in ("missing_db", "bad_sqlite", "missing_preview", "tag_mismatch", "symlink", "missing_index"):
+            with self.subTest(case=case):
+                cache = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+                base_release = _make_valid_base_release(cache / "base-assets", "v59.4.0-resources")
+                web_release = _make_valid_web_release(cache / "web", "v2.3.4")
+                if case == "missing_db":
+                    (base_release / "units/unit.db_").unlink()
+                elif case == "bad_sqlite":
+                    (base_release / "items/item.db_").write_bytes(b"not sqlite")
+                elif case == "missing_preview":
+                    preview = next((base_release / "previews/images").rglob("*.webp"))
+                    preview.unlink()
+                elif case == "tag_mismatch":
+                    manifest = json.loads((base_release / "manifest.json").read_text(encoding="utf-8"))
+                    manifest["release_tag"] = "v1.0.0-resources"
+                    (base_release / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                elif case == "symlink":
+                    (web_release / "extra-link").symlink_to(web_release / "index.html")
+                elif case == "missing_index":
+                    (web_release / "index.html").unlink()
+                with self.assertRaises(ValueError):
+                    init.validate_selection(self.environment, cache=cache)
+
+    def test_symlink_or_file_offline_dirs_rejected(self):
+        other = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.cache / "offline").symlink_to(other)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            init.validate_selection(self.environment)
+        (self.cache / "offline").unlink()
+        (self.cache / "offline").mkdir()
+        (self.cache / "offline" / "web").write_text("not a dir", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "directory"):
+            init.validate_selection(self.environment)
 
     def test_invalid_slug_rejected(self):
-        for slug in ("", "broken", "../bad", "a/..", "https://invalid"):
+        for slug in ("broken", "../bad", "a/..", "https://invalid"):
             with self.subTest(slug=slug), self.assertRaises(ValueError):
                 init.validate_selection(dict(self.environment, WEB_REPO=slug))
 
@@ -234,15 +348,16 @@ class TokenAndInstallTest(unittest.TestCase):
             init.update_token(reload_config=True)
         self.assertEqual(token.read_text(), "\nassets-revision=r3\n")
 
-    def run_main(self, arguments, calls):
-        sources = {"BASE_ASSETS": ("--repo", "sample/base"), "WEB": ("--repo", "sample/web")}
+    def run_main(self, arguments, calls, sources=None, cache=None):
+        if sources is None:
+            sources = {"BASE_ASSETS": ("--repo", "sample/base"), "WEB": ("--repo", "sample/web")}
         environment = {"BASE_ASSETS_TAG": "v59.4.0-resources", "WEB_TAG": "v1.0.0", "NPPS_KEY_PASSWORD": ""}
         with mock.patch.dict(os.environ, environment, clear=True), \
              mock.patch.object(sys, "argv", ["initializer", *arguments]), \
              mock.patch.object(init, "validate_selection", return_value=sources) as select, \
              mock.patch.object(init, "validate_local_config") as validate, \
              mock.patch.object(init.subprocess, "run", side_effect=calls), \
-             mock.patch.object(init, "CACHE", self.directory / "cache"):
+             mock.patch.object(init, "CACHE", self.directory / "cache" if cache is None else cache):
             code = init.main()
             self.assertNotIn("NPPS_KEY_PASSWORD", os.environ)
             return code, select, validate
@@ -265,6 +380,43 @@ class TokenAndInstallTest(unittest.TestCase):
         self.assertIn("--keep", calls.call_args_list[0].args[0])
         self.assertFalse((self.runtime / "release-in-progress").exists())
         self.assertTrue((self.runtime / "restart.token").read_text().splitlines()[0])
+
+    def test_installed_releases_activate_and_update_previous_without_fetch(self):
+        cache = self.directory / "cache"
+        base_old = _make_valid_base_release(cache / "base-assets", "v59.3.0-resources")
+        base_new = _make_valid_base_release(cache / "base-assets", "v59.4.0-resources")
+        web_new = _make_valid_web_release(cache / "web", "v1.0.0")
+        (cache / "base-assets" / "current").symlink_to(pathlib.Path("releases") / base_old.name)
+        (cache / "web" / "current").symlink_to(pathlib.Path("releases") / web_new.name)
+        calls = mock.Mock()
+        sources = {
+            "BASE_ASSETS": ("installed", str(base_new.resolve())),
+            "WEB": ("installed", str(web_new.resolve())),
+        }
+        code, _, _ = self.run_main([], calls, sources=sources, cache=cache)
+        self.assertEqual(code, 0)
+        calls.assert_not_called()
+        self.assertEqual((cache / "base-assets" / "current").resolve(), base_new.resolve())
+        self.assertEqual((cache / "base-assets" / ".previous-1").resolve(), base_old.resolve())
+        self.assertEqual((cache / "web" / "current").resolve(), web_new.resolve())
+        self.assertFalse((cache / "web" / ".previous-1").exists())
+        self.assertFalse((self.runtime / "release-in-progress").exists())
+        self.assertTrue((self.runtime / "restart.token").read_text().splitlines()[0])
+
+    def test_mixed_installed_and_fetched_mode(self):
+        cache = self.directory / "cache"
+        base_new = _make_valid_base_release(cache / "base-assets", "v59.4.0-resources")
+        calls = mock.Mock()
+        sources = {
+            "BASE_ASSETS": ("installed", str(base_new.resolve())),
+            "WEB": ("--repo", "sample/web"),
+        }
+        code, _, _ = self.run_main([], calls, sources=sources, cache=cache)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls.call_count, 1)
+        self.assertIn("web", calls.call_args_list[0].args[0])
+        self.assertEqual((cache / "base-assets" / "current").resolve(), base_new.resolve())
+        self.assertFalse((self.runtime / "release-in-progress").exists())
 
     def test_reload_never_checks_offline_sources(self):
         code, select, validate = self.run_main(["--reload"], mock.Mock())
