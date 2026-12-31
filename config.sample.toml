@@ -15,11 +15,10 @@ backend = "none"
 client_version = "59.4"
 
 [static_assets]
-base_dir = "/srv/release-cache/base-assets/current"
+base_dir = "/srv/resources"
 overlay_db = "/app/data/overlays.sqlite"
 compiled_dir = "/runtime/compiled"
-restart_token_file = "/runtime/restart.token"
-npps4_health_url = "http://127.0.0.1:51378/event-health"
+npps4_health_url = "http://npps4:51376/event-health"
 public_asset_base_url = "/game-assets"
 max_applied_snapshots = 10
 
