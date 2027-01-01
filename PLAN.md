@@ -4,17 +4,17 @@
 
 ## 架构概览
 
-1. **宿主机资源目录（无软链接）**：
+1. **宿主机资源目录**：
    - `resources/` 存放 `vX.Y.Z/`（由 `vX.Y.Z-resources` 剥离后缀命名）、可选 `staging/`、自动生成的 `.gitignore`（`*`）及原子更新的 `current.json`。
    - `admin-web/` 存放 `vX.Y.Z/`、可选 `staging/`、自动生成的 `.gitignore`（`*`）及原子更新的 `current.json`。
-   - `assets` 子命令完全独立于 Docker，不触碰运行中容器。
+   - `assets` 子命令仅在宿主机运行，无需 Docker 环境，不影响其他子命令管理的 Docker 容器状态。
 2. **标准 Compose 服务拓扑**：
-   - `npps4`：直接执行镜像原生 `main.py -H 0.0.0.0 -p 51376 -w ${NPPS4_WORKER:-1}`；健康检查同时探测 `127.0.0.1:51376/server_info.json` 与 `127.0.0.1:51376/event-health`。
-   - `admin-api`：独立 Compose 服务（无 `network_mode: service:npps4`），运行 `uvicorn npps4.run.admin_api:main`，依赖 `npps4` `service_healthy`。
+   - `npps4`：运行 `main.py -H 0.0.0.0 -p 51376 -w ${NPPS4_WORKER:-1}`；健康检查同时探测 `127.0.0.1:51376/server_info.json` 与 `127.0.0.1:51376/event-health`。
+   - `admin-api`：使用默认 Compose 网络（服务名 `admin-api`），运行 `uvicorn npps4.run.admin_api:main`，依赖 `npps4` `service_healthy`。
    - `caddy`：统一网关，依赖 `npps4` 与 `admin-api` `service_healthy`，仅暴露 `${CADDY_BIND_HOST}:${CADDY_HOST_PORT}`。
-   - `tunnel`：保留 `profiles: ["temp-tunnel"]`，挂载 `./runtime:/runtime`。
+   - `tunnel`：通过 `profiles: ["temp-tunnel"]` 按需启用，挂载 `./runtime:/runtime`。
 3. **启动前轻量预检与镜像解析**：
-   - 预检在宿主机执行，不拉起临时容器：检查 `.env`、`config/config.toml`（TOML 语法、关键 `[static_assets]` 路径、拒绝废弃 `dir`/`github`、容忍残留 `restart_token_file`）、`[main].server_private_key` 严格位于 `/keys/` 且宿主机文件非空、`resources/current.json` 与 `admin-web/current.json` 及其目标目录有效。
+   - 预检在宿主机直接执行：检查 `.env`、`config/config.toml`（TOML 语法与关键 `[static_assets]` 路径）、`[main].server_private_key` 严格位于 `/keys/` 且宿主机文件非空、`resources/current.json` 与 `admin-web/current.json` 及其目标目录有效。
    - 镜像解析顺序：`--image-file` > `--image` > `SERVER_IMAGE_FILE` > `SERVER_IMAGE`。归档文件执行 `docker load -i` 并 fail-closed 要求恰好加载 1 个镜像（拒绝符号链接归档路径），随后对 `npps4`/`admin-api` 禁用远程拉取（`--pull never`）。
    - 启动顺序：`stop caddy admin-api npps4` → 依次 `up -d --no-deps --no-build --pull never --wait --wait-timeout 180`（`npps4` → `admin-api` → `caddy`），任意服务未就绪则停下三个消费者。
 
