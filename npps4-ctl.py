@@ -2,10 +2,13 @@
 """Cross-platform controller for NPPS4 host assets and Docker Compose services."""
 
 import argparse
+import collections
 import collections.abc
 import contextlib
 import datetime
 import hashlib
+import http.client
+import io
 import json
 import os
 import pathlib
@@ -88,6 +91,9 @@ LOADED_IMAGE_RE = re.compile(r"Loaded image:\s+(\S+)\Z")
 LOADED_IMAGE_ID_RE = re.compile(r"Loaded image ID:\s+(sha256:[0-9a-f]{64})\Z")
 ARCHIVE_SUFFIXES = (".tar", ".tar.gz", ".tgz")
 STREAM_CHUNK_SIZE = 1024 * 1024
+DOWNLOAD_CHUNK_SIZE = 64 * 1024
+PROGRESS_INTERVAL_SECONDS = 0.1
+SPEED_WINDOW_SECONDS = 2.0
 WAIT_TIMEOUT_SECONDS = "180"
 
 
@@ -503,22 +509,328 @@ def _http_get_json(url: str, env: dict[str, str]) -> dict:
     return data
 
 
-def _http_download(url: str, destination: pathlib.Path, env: dict[str, str]) -> None:
+def _format_bytes(num_bytes: float) -> str:
+    units = ("B", "KiB", "MiB", "GiB", "TiB")
+    value = max(0.0, float(num_bytes))
+    for unit in units:
+        if value < 1024.0 or unit == units[-1]:
+            return f"{int(value)} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{value:.1f} TiB"
+
+
+def _format_duration(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    minutes, secs = divmod(total, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}" if hours else f"{minutes:02d}:{secs:02d}"
+
+
+def _stream_supports_unicode(stream: object) -> bool:
+    encoding = getattr(stream, "encoding", None) or sys.getdefaultencoding() or "ascii"
+    if encoding.lower().replace("-", "").replace("_", "") == "gb18030":
+        return False
+    try:
+        "█░".encode(encoding)
+    except (LookupError, UnicodeEncodeError):
+        return False
+    return True
+
+
+def _terminal_columns(stream: object) -> int:
+    raw_cols = os.environ.get("COLUMNS", "").strip()
+    if raw_cols.isascii() and raw_cols.isdigit():
+        parsed = int(raw_cols)
+        if parsed > 0:
+            return parsed
+    fileno = getattr(stream, "fileno", None)
+    if callable(fileno):
+        try:
+            cols = os.get_terminal_size(fileno()).columns
+            if cols > 0:
+                return cols
+        except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+            pass
+    cols = shutil.get_terminal_size((80, 24)).columns
+    return cols if cols > 0 else 80
+
+
+def _char_display_width(ch: str) -> int:
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _display_width(text: str) -> int:
+    return sum(_char_display_width(ch) for ch in text)
+
+
+def _progress_is_interactive(stream: object, *, show_progress: bool, env: dict[str, str]) -> bool:
+    if not show_progress:
+        return False
+    if env.get("TERM", "").strip().lower() == "dumb":
+        return False
+    isatty = getattr(stream, "isatty", None)
+    return bool(callable(isatty) and isatty())
+
+
+def _truncate_display(text: str, max_width: int) -> str:
+    if max_width <= 0:
+        return ""
+    if _display_width(text) <= max_width:
+        return text
+    if max_width <= 3:
+        out: list[str] = []
+        used = 0
+        for ch in text:
+            ch_w = _char_display_width(ch)
+            if used + ch_w > max_width:
+                break
+            out.append(ch)
+            used += ch_w
+        return "".join(out)
+    target = max_width - 3
+    out = []
+    used = 0
+    for ch in text:
+        ch_w = _char_display_width(ch)
+        if used + ch_w > target:
+            break
+        out.append(ch)
+        used += ch_w
+    return "".join(out) + "..."
+
+
+def _fit_line_without_bar(label: str, suffixes: collections.abc.Sequence[str], width: int) -> str:
+    for suffix in suffixes:
+        padded = f" {suffix}"
+        avail_label = width - _display_width(padded)
+        if avail_label >= 4:
+            return f"{_truncate_display(label, avail_label)}{padded}"
+        if _display_width(suffix) <= width:
+            return suffix
+    return _truncate_display(suffixes[-1], width)
+
+
+class _DownloadProgress:
+    def __init__(
+        self,
+        label: str,
+        total_bytes: int | None,
+        *,
+        stream=None,
+        interactive: bool = False,
+    ) -> None:
+        self.label = label
+        self.total = total_bytes if total_bytes is not None and total_bytes > 0 else None
+        self.stream = sys.stderr if stream is None else stream
+        self.interactive = interactive
+        self._disabled = self.stream is None
+        self.fill_char, self.empty_char = (
+            ("█", "░") if (not self._disabled and _stream_supports_unicode(self.stream)) else ("#", "-")
+        )
+        self.start = time.monotonic()
+        self.last_render = float("-inf")
+        self.last_len = 0
+        self.downloaded = 0
+        self.samples: collections.deque[tuple[float, int]] = collections.deque([(self.start, 0)])
+
+    def _bar(self, ratio: float, bar_width: int) -> str:
+        filled = int(bar_width * ratio)
+        return self.fill_char * filled + self.empty_char * (bar_width - filled)
+
+    def _speed(self, now: float) -> float:
+        cutoff = now - SPEED_WINDOW_SECONDS
+        while len(self.samples) > 1 and self.samples[1][0] < cutoff:
+            self.samples.popleft()
+        t0, b0 = self.samples[0]
+        dt = now - t0
+        return (self.downloaded - b0) / dt if dt > 1e-6 else 0.0
+
+    def update(self, chunk_size: int) -> None:
+        self.downloaded += chunk_size
+        if not self.interactive or self._disabled:
+            return
+        now = time.monotonic()
+        if len(self.samples) >= 2 and now - self.samples[-2][0] < 0.05:
+            self.samples[-1] = (now, self.downloaded)
+        else:
+            self.samples.append((now, self.downloaded))
+        if now - self.last_render >= PROGRESS_INTERVAL_SECONDS:
+            self._render(now, final=False)
+
+    def finish(self) -> tuple[int, float]:
+        now = time.monotonic()
+        elapsed = max(now - self.start, 1e-6)
+        if not self._disabled:
+            try:
+                if self.interactive:
+                    self._render(now, final=True)
+                    if not self._disabled:
+                        self.stream.write("\n")
+                        self.stream.flush()
+                    self.last_len = 0
+                else:
+                    avg_speed = self.downloaded / elapsed
+                    self.stream.write(
+                        f"{self.label} {_format_bytes(self.downloaded)} "
+                        f"in {elapsed:.1f}s ({_format_bytes(avg_speed)}/s)\n"
+                    )
+                    self.stream.flush()
+            except OSError:
+                self._disabled = True
+        return self.downloaded, elapsed
+
+    def abort(self) -> None:
+        if self.interactive and not self._disabled and self.last_len > 0:
+            try:
+                self.stream.write("\n")
+                self.stream.flush()
+            except OSError:
+                self._disabled = True
+            self.last_len = 0
+
+    def _render(self, now: float, *, final: bool) -> None:
+        if self._disabled:
+            return
+        self.last_render = now
+        elapsed = max(now - self.start, 1e-6)
+        speed = (self.downloaded / elapsed) if final else self._speed(now)
+        cols = _terminal_columns(self.stream)
+        width = max(cols - 1, 1)
+        speed_text = f"{_format_bytes(speed)}/s"
+        if self.total is not None:
+            ratio = 1.0 if final and self.downloaded >= self.total else min(self.downloaded / self.total, 1.0)
+            pct_text = f"{ratio * 100:5.1f}%"
+            bytes_text = f"{_format_bytes(self.downloaded)}/{_format_bytes(self.total)}"
+            if final:
+                time_text = _format_duration(elapsed)
+            elif speed > 0 and self.downloaded < self.total:
+                time_text = f"ETA {_format_duration((self.total - self.downloaded) / speed)}"
+            else:
+                time_text = ""
+            full_core = f"{pct_text} {bytes_text} {speed_text}" + (f" {time_text}" if time_text else "")
+            full_suffix = f" {full_core}"
+            min_label_len = min(_display_width(self.label), 12)
+            chosen_bar_width = 0
+            for candidate in (20, 16, 12, 10):
+                if min_label_len + (candidate + 3) + _display_width(full_suffix) <= width:
+                    chosen_bar_width = candidate
+                    break
+            if chosen_bar_width > 0:
+                bar_part = f" [{self._bar(ratio, chosen_bar_width)}]"
+                avail_label = width - _display_width(bar_part) - _display_width(full_suffix)
+                line = f"{_truncate_display(self.label, avail_label)}{bar_part}{full_suffix}"
+            else:
+                candidates = [full_core, f"{pct_text} {speed_text}" + (f" {time_text}" if time_text else "")]
+                if time_text:
+                    candidates.append(f"{speed_text} {time_text}")
+                candidates.extend((f"{pct_text} {speed_text}", speed_text))
+                line = _fit_line_without_bar(self.label, candidates, width)
+        else:
+            bytes_text = _format_bytes(self.downloaded)
+            time_text = _format_duration(elapsed)
+            candidates = (
+                f"{bytes_text} {speed_text} {time_text}",
+                f"{speed_text} {time_text}",
+                speed_text,
+            )
+            line = _fit_line_without_bar(self.label, candidates, width)
+        line_width = _display_width(line)
+        padding = " " * max(min(self.last_len, width) - line_width, 0)
+        try:
+            self.stream.write(f"\r{line}{padding}")
+            self.stream.flush()
+            self.last_len = line_width
+        except OSError:
+            self._disabled = True
+
+
+def _parse_content_length(headers: object) -> int | None:
+    if headers is None or not hasattr(headers, "get"):
+        return None
+    transfer_encoding = headers.get("Transfer-Encoding")
+    if isinstance(transfer_encoding, str) and "chunked" in transfer_encoding.lower():
+        return None
+    raw_len = headers.get("Content-Length")
+    if not isinstance(raw_len, str):
+        return None
+    stripped = raw_len.strip()
+    if stripped.isascii() and stripped.isdigit():
+        parsed_len = int(stripped)
+        if parsed_len > 0:
+            return parsed_len
+    return None
+
+
+def _http_download(
+    url: str,
+    destination: pathlib.Path,
+    env: dict[str, str],
+    *,
+    expected_size: int | None = None,
+    label: str | None = None,
+    emit_progress: bool = False,
+    interactive: bool = False,
+    progress_stream=None,
+) -> tuple[str, int, float]:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme.lower() != "https" or parsed.netloc.lower() != "api.github.com":
         raise ControlError(f"Refusing unsafe GitHub asset URL: {url}")
     request = urllib.request.Request(url, headers=_github_headers(env, "application/octet-stream"))
     opener = _build_url_opener(env, url)
+    hasher = hashlib.sha256()
+    downloaded = 0
+    start_time = time.monotonic()
+    progress: _DownloadProgress | None = None
+    created = False
+
+    def _cleanup() -> None:
+        if created:
+            destination.unlink(missing_ok=True)
+        if progress is not None:
+            with contextlib.suppress(OSError):
+                progress.abort()
+
     try:
-        with opener.open(request, timeout=300) as response, destination.open("xb") as output:
-            while chunk := response.read(STREAM_CHUNK_SIZE):
-                output.write(chunk)
+        with opener.open(request, timeout=300) as response:
+            header_size = _parse_content_length(response.headers)
+            total = (
+                header_size
+                if header_size is not None
+                else (expected_size if expected_size is not None and expected_size > 0 else None)
+            )
+            if emit_progress:
+                if sys.stdout is not None:
+                    sys.stdout.flush()
+                progress = _DownloadProgress(
+                    label or destination.name,
+                    total,
+                    stream=progress_stream,
+                    interactive=interactive,
+                )
+            with destination.open("xb") as output:
+                created = True
+                while chunk := response.read(DOWNLOAD_CHUNK_SIZE):
+                    output.write(chunk)
+                    hasher.update(chunk)
+                    downloaded += len(chunk)
+                    if progress is not None:
+                        progress.update(len(chunk))
     except urllib.error.HTTPError as error:
-        destination.unlink(missing_ok=True)
+        _cleanup()
         raise ControlError(f"Failed downloading {destination.name}: HTTP {error.code}") from error
-    except OSError as error:
-        destination.unlink(missing_ok=True)
+    except (OSError, http.client.HTTPException) as error:
+        _cleanup()
         raise ControlError(f"Failed downloading {destination.name}: {error}") from error
+    except BaseException:
+        _cleanup()
+        raise
+    if progress is not None:
+        downloaded, elapsed = progress.finish()
+    else:
+        elapsed = max(time.monotonic() - start_time, 1e-6)
+    return hasher.hexdigest(), downloaded, elapsed
 
 
 class _AssetSource:
@@ -531,11 +843,19 @@ class _AssetSource:
         target: str,
         downloads: pathlib.Path,
         env: dict[str, str],
+        show_progress: bool = True,
+        progress_stream=None,
     ) -> None:
         self.from_dir = from_dir
+        self.target = target
+        self.repo: str | None = None
         self.downloads = downloads
         self.env = env
+        self.show_progress = show_progress
+        self.progress_stream = progress_stream
         self.assets: dict[str, str] = {}
+        self.asset_sizes: dict[str, int] = {}
+        self.downloaded_sha256: dict[str, str] = {}
         self.release_tag = release_tag
         if from_dir is not None:
             if from_dir.is_symlink() or not from_dir.is_dir():
@@ -544,6 +864,7 @@ class _AssetSource:
 
         assert repo is not None
         slug = _validate_repo_slug(repo, target)
+        self.repo = slug
         if release_tag is None:
             api_url = f"https://api.github.com/repos/{slug}/releases/latest"
         else:
@@ -577,6 +898,36 @@ class _AssetSource:
             if parsed_url.scheme.lower() != "https" or parsed_url.netloc.lower() != "api.github.com":
                 raise ControlError(f"Unsafe asset URL for {name!r} in GitHub release {tag_name}")
             self.assets[name] = url
+            raw_size = asset.get("size")
+            if type(raw_size) is int and raw_size >= 0:
+                self.asset_sizes[name] = raw_size
+
+    def is_remote(self) -> bool:
+        return self.from_dir is None
+
+    def is_downloaded(self, name: str) -> bool:
+        return self.from_dir is not None or (self.downloads / name).exists()
+
+    def asset_size(self, name: str, fallback: int | None = None) -> int | None:
+        size = self.asset_sizes.get(name)
+        if type(size) is int and size >= 0:
+            return size
+        if type(fallback) is int and fallback >= 0:
+            return fallback
+        return None
+
+    def require_assets(self, names: collections.abc.Iterable[str]) -> None:
+        for name in names:
+            _safe_asset_name(name)
+            if self.is_remote() and name not in self.assets:
+                raise ControlError(f"Missing GitHub release asset: {name}")
+
+    def cached_sha256(self, name: str) -> str:
+        if name in self.downloaded_sha256:
+            return self.downloaded_sha256[name]
+        digest = _sha256_file(self.get(name))
+        self.downloaded_sha256[name] = digest
+        return digest
 
     def names(self) -> set[str]:
         if self.from_dir is not None:
@@ -594,8 +945,62 @@ class _AssetSource:
             raise ControlError(f"Missing GitHub release asset: {name}")
         destination = self.downloads / name
         if not destination.exists():
-            _http_download(self.assets[name], destination, self.env)
+            digest, _, _ = _http_download(
+                self.assets[name],
+                destination,
+                self.env,
+                expected_size=self.asset_size(name),
+                emit_progress=False,
+            )
+            self.downloaded_sha256[name] = digest
         return destination
+
+    def download_and_verify(
+        self,
+        name: str,
+        expected_sha256: str,
+        *,
+        expected_size: int | None = None,
+        label: str | None = None,
+    ) -> tuple[pathlib.Path, int, float]:
+        _safe_asset_name(name)
+        if not self.is_remote():
+            path = self.get(name)
+            digest = _sha256_file(path)
+            if digest != expected_sha256:
+                raise ControlError(f"SHA-256 mismatch for {name}")
+            return path, path.stat().st_size, 0.0
+        if name not in self.assets:
+            raise ControlError(f"Missing GitHub release asset: {name}")
+        destination = self.downloads / name
+        if destination.exists():
+            digest = self.cached_sha256(name)
+            if digest != expected_sha256:
+                destination.unlink(missing_ok=True)
+                self.downloaded_sha256.pop(name, None)
+                raise ControlError(f"SHA-256 mismatch for {name}")
+            return destination, destination.stat().st_size, 0.0
+        stream = sys.stderr if self.progress_stream is None else self.progress_stream
+        interactive = _progress_is_interactive(
+            stream,
+            show_progress=self.show_progress,
+            env=self.env,
+        )
+        digest, downloaded, elapsed = _http_download(
+            self.assets[name],
+            destination,
+            self.env,
+            expected_size=self.asset_size(name, expected_size),
+            label=label or name,
+            emit_progress=True,
+            interactive=interactive,
+            progress_stream=stream,
+        )
+        if digest != expected_sha256:
+            destination.unlink(missing_ok=True)
+            raise ControlError(f"SHA-256 mismatch for {name}")
+        self.downloaded_sha256[name] = digest
+        return destination, downloaded, elapsed
 
 
 def _manifest_record(record: object, expected_name: str | None = None) -> tuple[str, int, str]:
@@ -618,6 +1023,69 @@ def _verify_checksums(source: _AssetSource, required: set[str]) -> dict[str, str
     for name, expected in checksums.items():
         if _sha256_file(source.get(name)) != expected:
             raise ControlError(f"SHA-256 mismatch for {name}")
+    return checksums
+
+
+def _download_and_verify_remote(
+    source: _AssetSource,
+    checksums: dict[str, str],
+    ordered_names: collections.abc.Sequence[str],
+    size_hints: dict[str, int],
+) -> dict[str, str]:
+    source.require_assets(checksums.keys())
+    for name, expected in checksums.items():
+        if source.is_downloaded(name) and source.cached_sha256(name) != expected:
+            raise ControlError(f"SHA-256 mismatch for {name}")
+
+    pending: list[str] = []
+    seen: set[str] = set()
+    for name in ordered_names:
+        if name in checksums and name not in seen and not source.is_downloaded(name):
+            pending.append(name)
+            seen.add(name)
+    for name in checksums:
+        if name not in seen and not source.is_downloaded(name):
+            pending.append(name)
+            seen.add(name)
+
+    if pending:
+        entries = [(name, source.asset_size(name, size_hints.get(name))) for name in pending]
+        known_sizes = [size for _, size in entries if size is not None]
+        if len(known_sizes) == len(entries):
+            total_str = f"total {_format_bytes(sum(known_sizes))}"
+        elif known_sizes:
+            total_str = f"total >= {_format_bytes(sum(known_sizes))} (some sizes unknown)"
+        else:
+            total_str = "total size unknown"
+        print(
+            f"[{source.target}] Release {source.release_tag} ({source.repo}): "
+            f"{len(entries)} file(s) to download, {total_str}"
+        )
+        for name, size in entries:
+            size_text = _format_bytes(size) if size is not None else "unknown size"
+            print(f"  - {name} ({size_text})")
+        if sys.stdout is not None:
+            sys.stdout.flush()
+
+        batch_start = time.monotonic()
+        total_downloaded = 0
+        total_files = len(entries)
+        for index, (name, size) in enumerate(entries, start=1):
+            label = f"[{source.target}] [{index}/{total_files}] {name}"
+            _, downloaded, _ = source.download_and_verify(
+                name,
+                checksums[name],
+                expected_size=size,
+                label=label,
+            )
+            total_downloaded += downloaded
+        batch_elapsed = max(time.monotonic() - batch_start, 1e-6)
+        avg_speed = total_downloaded / batch_elapsed
+        print(
+            f"[{source.target}] Downloaded {total_files} file(s) "
+            f"({_format_bytes(total_downloaded)}) in {batch_elapsed:.1f}s "
+            f"({_format_bytes(avg_speed)}/s)."
+        )
     return checksums
 
 
@@ -727,9 +1195,12 @@ def _install_resources_into(
     release_tag: str,
     existing_roots: list[pathlib.Path],
 ) -> None:
+    if source.is_remote():
+        print(f"[{source.target}] Fetching release metadata...")
     checksums = _read_checksums(source.get("SHA256SUMS"))
     manifest_path = source.get("manifest.json")
-    if "manifest.json" not in checksums or _sha256_file(manifest_path) != checksums["manifest.json"]:
+    manifest_digest = source.cached_sha256("manifest.json") if source.is_remote() else _sha256_file(manifest_path)
+    if "manifest.json" not in checksums or manifest_digest != checksums["manifest.json"]:
         raise ControlError("Missing or mismatched SHA-256 for manifest.json")
     manifest = _read_json_object(manifest_path, "manifest.json")
     if type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 2:
@@ -756,7 +1227,20 @@ def _install_resources_into(
     if len(set(names)) != len(names):
         raise ControlError("Duplicate archive entry in resource manifest")
 
-    verified = _verify_checksums(source, {"manifest.json", *names})
+    if source.is_remote():
+        missing = {"manifest.json", *names} - checksums.keys()
+        if missing:
+            raise ControlError(f"SHA256SUMS is missing entries: {', '.join(sorted(missing))}")
+        size_hints: dict[str, int] = {}
+        for _, name, record in archives:
+            _, expected_size, expected_sha = _manifest_record(record)
+            size_hints[name] = expected_size
+            if checksums[name] != expected_sha:
+                raise ControlError(f"Manifest size or SHA-256 mismatch: {name}")
+        verified = _download_and_verify_remote(source, checksums, names, size_hints)
+        print(f"[{source.target}] Extracting and validating release...")
+    else:
+        verified = _verify_checksums(source, {"manifest.json", *names})
     for _, name, record in archives:
         _, expected_size, expected_sha = _manifest_record(record)
         path = source.get(name)
@@ -779,19 +1263,37 @@ def _install_resources_into(
     shutil.copyfile(manifest_path, stage / "manifest.json")
 
 
+def _validate_admin_web_manifest(manifest: dict, archive_name: str, expected_sha: str) -> None:
+    if manifest.get("base_path") != "/admin/":
+        raise ControlError("admin-web manifest base_path must be '/admin/'")
+    if manifest.get("filename") != archive_name:
+        raise ControlError("admin-web manifest filename does not match ZIP archive")
+    if manifest.get("sha256") != expected_sha:
+        raise ControlError("admin-web manifest sha256 does not match ZIP archive")
+
+
 def _install_admin_web_into(source: _AssetSource, stage: pathlib.Path) -> None:
     zips = sorted(name for name in source.names() if name.lower().endswith(".zip"))
     if len(zips) != 1:
         raise ControlError(f"admin-web release must contain exactly one ZIP archive (found {len(zips)})")
     archive_name = zips[0]
-    checksums = _verify_checksums(source, {archive_name, "manifest.json"})
-    manifest = _read_json_object(source.get("manifest.json"), "manifest.json")
-    if manifest.get("base_path") != "/admin/":
-        raise ControlError("admin-web manifest base_path must be '/admin/'")
-    if manifest.get("filename") != archive_name:
-        raise ControlError("admin-web manifest filename does not match ZIP archive")
-    if manifest.get("sha256") != checksums[archive_name]:
-        raise ControlError("admin-web manifest sha256 does not match ZIP archive")
+    if source.is_remote():
+        print(f"[{source.target}] Fetching release metadata...")
+        checksums = _read_checksums(source.get("SHA256SUMS"))
+        missing = {archive_name, "manifest.json"} - checksums.keys()
+        if missing:
+            raise ControlError(f"SHA256SUMS is missing entries: {', '.join(sorted(missing))}")
+        manifest_path = source.get("manifest.json")
+        if source.cached_sha256("manifest.json") != checksums["manifest.json"]:
+            raise ControlError("SHA-256 mismatch for manifest.json")
+        manifest = _read_json_object(manifest_path, "manifest.json")
+        _validate_admin_web_manifest(manifest, archive_name, checksums[archive_name])
+        _download_and_verify_remote(source, checksums, [archive_name], {})
+        print(f"[{source.target}] Extracting and validating release...")
+    else:
+        checksums = _verify_checksums(source, {archive_name, "manifest.json"})
+        manifest = _read_json_object(source.get("manifest.json"), "manifest.json")
+        _validate_admin_web_manifest(manifest, archive_name, checksums[archive_name])
     _extract_zip(source.get(archive_name), stage)
     index_path = stage / "index.html"
     if not index_path.is_file() or index_path.stat().st_size == 0:
@@ -816,6 +1318,8 @@ def pull_asset(
     from_dir: pathlib.Path | None = None,
     activate: bool = True,
     env: dict[str, str] | None = None,
+    show_progress: bool = True,
+    progress_stream=None,
 ) -> dict:
     effective_env = load_effective_env(deploy_dir, require_env_file=False) if env is None else env
     tree_dir = _ensure_tree_dir(deploy_dir / target)
@@ -858,6 +1362,8 @@ def pull_asset(
         repo = effective_env.get(repo_key, "").strip() or DEFAULT_REPOS[target]
 
     source_kind = "offline" if from_dir is not None else "github"
+    if from_dir is None:
+        print(f"[{target}] Resolving release from {repo} ({release_tag or 'latest'})...")
     with tempfile.TemporaryDirectory(prefix=".downloads-", dir=tree_dir) as downloads_tmp:
         source = _AssetSource(
             from_dir=from_dir,
@@ -866,6 +1372,8 @@ def pull_asset(
             target=target,
             downloads=pathlib.Path(downloads_tmp),
             env=effective_env,
+            show_progress=show_progress,
+            progress_stream=progress_stream,
         )
         assert source.release_tag is not None
         dir_name, release_tag = _normalize_version_spec(target, source.release_tag)
@@ -1410,6 +1918,7 @@ def build_parser() -> argparse.ArgumentParser:
     pull_parser.add_argument("--version", help="Exact release version (vX.Y.Z or vX.Y.Z-resources for resources)")
     pull_parser.add_argument("--from-dir", type=pathlib.Path, help="Import from a local offline release directory")
     pull_parser.add_argument("--no-activate", action="store_true", help="Install without updating current.json")
+    pull_parser.add_argument("--no-progress", action="store_true", help="Disable interactive download progress bar")
 
     use_parser = assets_sub.add_parser("use", help="Switch active version in current.json")
     use_parser.add_argument("target", choices=TARGETS)
@@ -1463,6 +1972,7 @@ def run(argv: collections.abc.Sequence[str] | None = None, *, deploy_dir: pathli
                         from_dir=args.from_dir,
                         activate=not args.no_activate,
                         env=env,
+                        show_progress=not args.no_progress,
                     )
                 return 0
             if args.assets_command == "use":
@@ -1516,6 +2026,9 @@ def run(argv: collections.abc.Sequence[str] | None = None, *, deploy_dir: pathli
             _run_docker(use_sudo, cmd, cwd=root, env=env)
             return 0
         raise ControlError(f"Unknown command: {args.command}")
+    except KeyboardInterrupt:
+        print("npps4-ctl: interrupted", file=sys.stderr)
+        return 130
     except (ControlError, OSError, ValueError, RuntimeError, zipfile.BadZipFile, sqlite3.Error, zlib.error) as error:
         print(f"npps4-ctl: {error}", file=sys.stderr)
         return 1

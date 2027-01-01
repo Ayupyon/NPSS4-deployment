@@ -3,11 +3,13 @@
 import contextlib
 import errno
 import hashlib
+import http.client
 import importlib.util
 import io
 import json
 import os
 import pathlib
+import random
 import shutil
 import socket
 import sqlite3
@@ -505,6 +507,843 @@ class HostPreflightTest(unittest.TestCase):
         (self.deploy / "keys" / "server_private_key.pem").write_bytes(b"")
         with self.assertRaisesRegex(ctl.ControlError, "empty"):
             ctl.validate_host_config(self.deploy, {})
+
+
+class _FakeProgressStream(io.StringIO):
+    def __init__(self, *, tty: bool = True, encoding: str = "utf-8") -> None:
+        super().__init__()
+        self._tty = tty
+        self._encoding = encoding
+
+    @property
+    def encoding(self) -> str:
+        return self._encoding
+
+    def isatty(self) -> bool:
+        return self._tty
+
+
+class _FakeHttpResponse:
+    def __init__(
+        self,
+        data: bytes,
+        *,
+        headers: dict[str, str] | None = None,
+        on_read=None,
+        read_sizes: list[int] | None = None,
+    ) -> None:
+        self._stream = io.BytesIO(data)
+        self.headers = {} if headers is None else dict(headers)
+        self._on_read = on_read
+        self._read_sizes = read_sizes
+        self.status = 200
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def read(self, size: int = -1) -> bytes:
+        if self._read_sizes is not None:
+            self._read_sizes.append(size)
+        chunk = self._stream.read(size)
+        if self._on_read is not None and chunk:
+            self._on_read(chunk)
+        return chunk
+
+
+class _FakeOpener:
+    def __init__(
+        self,
+        payloads: dict[str, bytes],
+        *,
+        include_content_length: bool = True,
+        headers_by_url: dict[str, dict[str, str]] | None = None,
+        on_read=None,
+    ) -> None:
+        self.payloads = payloads
+        self.include_content_length = include_content_length
+        self.headers_by_url = headers_by_url or {}
+        self.on_read = on_read
+        self.requested_urls: list[str] = []
+        self.read_sizes: list[int] = []
+
+    def open(self, request, timeout: int = 300):
+        url = request.full_url if hasattr(request, "full_url") else str(request)
+        self.requested_urls.append(url)
+        data = self.payloads[url]
+        if url in self.headers_by_url:
+            headers = self.headers_by_url[url]
+        elif self.include_content_length:
+            headers = {"Content-Length": str(len(data))}
+        else:
+            headers = {}
+        callback = (lambda chunk: self.on_read(url, chunk)) if self.on_read is not None else None
+        return _FakeHttpResponse(data, headers=headers, on_read=callback, read_sizes=self.read_sizes)
+
+
+def _build_remote_release(
+    directory: pathlib.Path,
+    repo: str,
+    tag: str,
+    *,
+    include_sizes: bool = True,
+    omit_size_for: set[str] | None = None,
+    skip_assets: set[str] | None = None,
+) -> tuple[dict, dict[str, bytes], dict[str, str]]:
+    omit = omit_size_for or set()
+    skip = skip_assets or set()
+    assets = []
+    payloads: dict[str, bytes] = {}
+    url_by_name: dict[str, str] = {}
+    for index, path in enumerate(sorted(directory.iterdir()), start=1):
+        if not path.is_file() or path.name in skip:
+            continue
+        url = f"https://api.github.com/repos/{repo}/releases/assets/{index}"
+        data = path.read_bytes()
+        entry: dict[str, object] = {"name": path.name, "url": url}
+        if include_sizes and path.name not in omit:
+            entry["size"] = len(data)
+        assets.append(entry)
+        payloads[url] = data
+        url_by_name[path.name] = url
+    release = {"tag_name": tag, "draft": False, "prerelease": False, "assets": assets}
+    return release, payloads, url_by_name
+
+
+class RemotePullProgressTest(unittest.TestCase):
+    def setUp(self):
+        self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.deploy = self.root / "deploy"
+        self.deploy.mkdir()
+
+    def _stepping_clock(self, step: float = 0.2):
+        current = [100.0]
+
+        def monotonic() -> float:
+            current[0] += step
+            return current[0]
+
+        return monotonic
+
+    def test_remote_resources_pull_tty_unicode_logs_order_and_progress(self):
+        webp = random.Random(0).randbytes(140 * 1024)
+        src = _make_offline_resources(self.root / "res-src", "v59.4.0-resources", webp_bytes=webp)
+        release, payloads, url_by_name = _build_remote_release(
+            src, "Ayupyon/NPPS4-base-assets", "v59.4.0-resources"
+        )
+        opener = _FakeOpener(payloads)
+        stdout = io.StringIO()
+        stderr = _FakeProgressStream(tty=True, encoding="utf-8")
+
+        with (
+            mock.patch.object(ctl, "_http_get_json", return_value=release),
+            mock.patch.object(ctl, "_build_url_opener", return_value=opener),
+            mock.patch.object(ctl, "_sha256_file", side_effect=AssertionError("unexpected disk re-hash")),
+            mock.patch.object(ctl.time, "monotonic", side_effect=self._stepping_clock(0.2)),
+            mock.patch.object(ctl.shutil, "get_terminal_size", return_value=os.terminal_size((120, 24))),
+            contextlib.redirect_stdout(stdout),
+        ):
+            descriptor = ctl.pull_asset(self.deploy, "resources", env={}, progress_stream=stderr)
+
+        self.assertEqual(descriptor["active"], "v59.4.0")
+        out = stdout.getvalue()
+        err = stderr.getvalue()
+        self.assertIn("[resources] Resolving release from Ayupyon/NPPS4-base-assets (latest)...", out)
+        self.assertIn("[resources] Fetching release metadata...", out)
+        self.assertIn(
+            "[resources] Release v59.4.0-resources (Ayupyon/NPPS4-base-assets): 6 file(s) to download, total ",
+            out,
+        )
+        listed = [line.strip().split()[1] for line in out.splitlines() if line.startswith("  - ")]
+        self.assertEqual(
+            listed,
+            [
+                "units-bundle.zip",
+                "items-bundle.zip",
+                "songs-bundle.zip",
+                "events-bundle.zip",
+                "previews-bundle.zip",
+                "previews-shard-000.zip",
+            ],
+        )
+        self.assertNotIn("SHA256SUMS", "\n".join(listed))
+        self.assertNotIn("manifest.json", "\n".join(listed))
+        self.assertNotIn("SHA256SUMS", err)
+        self.assertNotIn("manifest.json", err)
+        self.assertTrue(opener.read_sizes)
+        self.assertTrue(all(size == ctl.DOWNLOAD_CHUNK_SIZE for size in opener.read_sizes))
+        self.assertIn("[resources] Downloaded 6 file(s) (", out)
+        self.assertIn("[resources] Extracting and validating release...", out)
+        self.assertEqual(opener.requested_urls[0], url_by_name["SHA256SUMS"])
+        self.assertEqual(opener.requested_urls[1], url_by_name["manifest.json"])
+
+        self.assertIn("\r", err)
+        self.assertIn("█", err)
+        self.assertIn("░", err)
+        self.assertIn("[1/6]", err)
+        self.assertIn("[6/6]", err)
+        self.assertIn("100.0%", err)
+        self.assertIn("/s", err)
+        self.assertIn("ETA ", err)
+        self.assertTrue(err.endswith("\n"))
+
+    def test_remote_resources_manifest_shard_order_and_extra_entry(self):
+        src = _make_offline_resources(self.root / "res-multi", "v59.4.0-resources", webp_bytes=b"w0")
+        webp1 = b"w1"
+        sha1 = _sha256(webp1)
+        rel1 = f"images/{sha1[:2]}/{sha1}.webp"
+        shard1_bytes = _zip_bytes([(rel1, webp1, None)])
+        (src / "previews-shard-001.zip").write_bytes(shard1_bytes)
+        manifest = json.loads((src / "manifest.json").read_text(encoding="utf-8"))
+        shard0 = manifest["modules"]["previews"]["shards"][0]
+        shard1 = {
+            "bundle": "previews-shard-001.zip",
+            "size": len(shard1_bytes),
+            "sha256": _sha256(shard1_bytes),
+            "files": [rel1],
+        }
+        # Intentionally place shard-001 before shard-000 in manifest.
+        manifest["modules"]["previews"]["shards"] = [shard1, shard0]
+        previews_bundle = _zip_bytes(
+            [("manifest.json", json.dumps({"shards": [shard1, shard0]}).encode("utf-8"), None)]
+        )
+        (src / "previews-bundle.zip").write_bytes(previews_bundle)
+        manifest["modules"]["previews"]["size"] = len(previews_bundle)
+        manifest["modules"]["previews"]["sha256"] = _sha256(previews_bundle)
+        manifest_bytes = json.dumps(manifest).encode("utf-8")
+        (src / "manifest.json").write_bytes(manifest_bytes)
+        extra = b"extra-notes"
+        (src / "notes.txt").write_bytes(extra)
+        checksums = [
+            f"{_sha256((src / name).read_bytes())}  {name}"
+            for name in (
+                "units-bundle.zip",
+                "items-bundle.zip",
+                "songs-bundle.zip",
+                "events-bundle.zip",
+                "previews-bundle.zip",
+                "previews-shard-000.zip",
+                "previews-shard-001.zip",
+                "manifest.json",
+                "notes.txt",
+            )
+        ]
+        (src / "SHA256SUMS").write_text("\n".join(checksums) + "\n", encoding="utf-8")
+        release, payloads, _ = _build_remote_release(
+            src, "Ayupyon/NPPS4-base-assets", "v59.4.0-resources"
+        )
+        stdout = io.StringIO()
+        stderr = _FakeProgressStream(tty=False, encoding="utf-8")
+        with (
+            mock.patch.object(ctl, "_http_get_json", return_value=release),
+            mock.patch.object(ctl, "_build_url_opener", return_value=_FakeOpener(payloads)),
+            mock.patch.object(ctl.time, "monotonic", side_effect=self._stepping_clock(0.2)),
+            contextlib.redirect_stdout(stdout),
+        ):
+            ctl.pull_asset(self.root / "deploy-multi", "resources", env={}, progress_stream=stderr)
+        listed = [line.strip().split()[1] for line in stdout.getvalue().splitlines() if line.startswith("  - ")]
+        self.assertEqual(
+            listed,
+            [
+                "units-bundle.zip",
+                "items-bundle.zip",
+                "songs-bundle.zip",
+                "events-bundle.zip",
+                "previews-bundle.zip",
+                "previews-shard-001.zip",
+                "previews-shard-000.zip",
+                "notes.txt",
+            ],
+        )
+
+    def test_sliding_window_speed_decays_with_fast_coalesced_chunks(self):
+        clock = [0.0]
+
+        def monotonic() -> float:
+            return clock[0]
+
+        stream = _FakeProgressStream(tty=True, encoding="utf-8")
+        with mock.patch.object(ctl.time, "monotonic", side_effect=monotonic):
+            progress = ctl._DownloadProgress("fast-then-slow.zip", 10 * 1024 * 1024, stream=stream, interactive=True)
+            # 1.0s fast burst: 10 KiB every 0.01s (~1 MiB/s)
+            for _ in range(100):
+                clock[0] += 0.01
+                progress.update(10 * 1024)
+            fast_speed = progress._speed(clock[0])
+            # 2.5s slow phase: 1 KiB every 0.01s (~100 KiB/s)
+            for _ in range(250):
+                clock[0] += 0.01
+                progress.update(1 * 1024)
+            slow_speed = progress._speed(clock[0])
+            avg_speed = progress.downloaded / clock[0]
+        self.assertGreater(len(progress.samples), 10)
+        self.assertGreater(fast_speed, 800 * 1024)
+        self.assertLess(slow_speed, 150 * 1024)
+        self.assertLess(slow_speed, avg_speed * 0.5)
+
+    def test_remote_admin_web_pull_tty_orders_zip_before_extra_files(self):
+        src = _make_offline_web(self.root / "web-src")
+        extra = b"release notes"
+        (src / "notes.txt").write_bytes(extra)
+        checksums_path = src / "SHA256SUMS"
+        checksums_path.write_text(
+            checksums_path.read_text(encoding="utf-8") + f"{_sha256(extra)}  notes.txt\n",
+            encoding="utf-8",
+        )
+        release, payloads, _ = _build_remote_release(
+            src, "Ayupyon/NPPS4-web-management-frontend", "v1.2.3"
+        )
+        opener = _FakeOpener(payloads)
+        stdout = io.StringIO()
+        stderr = _FakeProgressStream(tty=True, encoding="utf-8")
+
+        with (
+            mock.patch.object(ctl, "_http_get_json", return_value=release),
+            mock.patch.object(ctl, "_build_url_opener", return_value=opener),
+            mock.patch.object(ctl, "_sha256_file", side_effect=AssertionError("unexpected disk re-hash")),
+            mock.patch.object(ctl.time, "monotonic", side_effect=self._stepping_clock(0.2)),
+            mock.patch.object(ctl.shutil, "get_terminal_size", return_value=os.terminal_size((120, 24))),
+            contextlib.redirect_stdout(stdout),
+        ):
+            descriptor = ctl.pull_asset(self.deploy, "admin-web", env={}, progress_stream=stderr)
+
+        self.assertEqual(descriptor["active"], "v1.2.3")
+        out = stdout.getvalue()
+        listed = [line.strip().split()[1] for line in out.splitlines() if line.startswith("  - ")]
+        self.assertEqual(listed, ["web-management-dist.zip", "notes.txt"])
+        self.assertIn("[admin-web] Downloaded 2 file(s) (", out)
+        self.assertIn("[admin-web] Extracting and validating release...", out)
+        self.assertIn("[1/2] web-management-dist.zip", stderr.getvalue())
+        self.assertIn("[2/2] notes.txt", stderr.getvalue())
+
+    def test_progress_ascii_fallback_for_non_utf8_encodings(self):
+        for encoding in ("ascii", "cp936", "gb18030"):
+            with self.subTest(encoding=encoding):
+                stream = _FakeProgressStream(tty=True, encoding=encoding)
+                with (
+                    mock.patch.object(ctl.time, "monotonic", side_effect=self._stepping_clock(0.2)),
+                    mock.patch.object(ctl.shutil, "get_terminal_size", return_value=os.terminal_size((120, 24))),
+                ):
+                    progress = ctl._DownloadProgress(
+                        "[admin-web] [1/1] web.zip", 1024, stream=stream, interactive=True
+                    )
+                    progress.update(512)
+                    progress.finish()
+                rendered = stream.getvalue()
+                self.assertIn("#", rendered)
+                self.assertIn("-", rendered)
+                self.assertNotIn("█", rendered)
+                self.assertNotIn("░", rendered)
+
+    def test_non_tty_term_dumb_and_no_progress_degrade_cleanly(self):
+        src = _make_offline_web(self.root / "web-src")
+        release, payloads, _ = _build_remote_release(
+            src, "Ayupyon/NPPS4-web-management-frontend", "v1.2.3"
+        )
+        cases = (
+            ("non-tty", False, True, {}),
+            ("term-dumb", True, True, {"TERM": "dumb"}),
+            ("no-progress", True, False, {}),
+        )
+        for name, tty, show_progress, env in cases:
+            with self.subTest(case=name):
+                deploy = self.root / f"deploy-{name}"
+                deploy.mkdir()
+                opener = _FakeOpener(payloads)
+                stdout = io.StringIO()
+                stderr = _FakeProgressStream(tty=tty, encoding="utf-8")
+                with (
+                    mock.patch.object(ctl, "_http_get_json", return_value=release),
+                    mock.patch.object(ctl, "_build_url_opener", return_value=opener),
+                    mock.patch.object(ctl.time, "monotonic", side_effect=self._stepping_clock(0.2)),
+                    contextlib.redirect_stdout(stdout),
+                ):
+                    ctl.pull_asset(
+                        deploy,
+                        "admin-web",
+                        env=env,
+                        show_progress=show_progress,
+                        progress_stream=stderr,
+                    )
+                err = stderr.getvalue()
+                out = stdout.getvalue()
+                self.assertNotIn("\r", err)
+                lines = [line for line in err.splitlines() if line]
+                self.assertEqual(len(lines), 1)
+                self.assertIn("[admin-web] [1/1] web-management-dist.zip", lines[0])
+                self.assertIn(" in ", lines[0])
+                self.assertIn("/s)", lines[0])
+                self.assertIn("1 file(s) to download", out)
+                self.assertIn("[admin-web] Downloaded 1 file(s) (", out)
+                self.assertIn("[admin-web] Extracting and validating release...", out)
+
+    def test_size_fallback_chain_and_indeterminate_mode(self):
+        # Content-Length omitted, API size present -> uses API size for percentage.
+        web_src = _make_offline_web(self.root / "web-api-size")
+        release_api, payloads_api, _ = _build_remote_release(
+            web_src, "Ayupyon/NPPS4-web-management-frontend", "v1.2.3", include_sizes=True
+        )
+        stdout = io.StringIO()
+        stderr = _FakeProgressStream(tty=True, encoding="utf-8")
+        with (
+            mock.patch.object(ctl, "_http_get_json", return_value=release_api),
+            mock.patch.object(
+                ctl, "_build_url_opener", return_value=_FakeOpener(payloads_api, include_content_length=False)
+            ),
+            mock.patch.object(ctl.time, "monotonic", side_effect=self._stepping_clock(0.2)),
+            contextlib.redirect_stdout(stdout),
+        ):
+            ctl.pull_asset(self.root / "d-api", "admin-web", env={}, progress_stream=stderr)
+        self.assertIn("100.0%", stderr.getvalue())
+
+        # Content-Length & API size omitted, manifest size present (resources) -> uses manifest size.
+        res_src = _make_offline_resources(self.root / "res-manifest-size", "v59.4.0-resources")
+        release_res, payloads_res, _ = _build_remote_release(
+            res_src, "Ayupyon/NPPS4-base-assets", "v59.4.0-resources", include_sizes=False
+        )
+        stdout = io.StringIO()
+        stderr = _FakeProgressStream(tty=True, encoding="utf-8")
+        with (
+            mock.patch.object(ctl, "_http_get_json", return_value=release_res),
+            mock.patch.object(
+                ctl, "_build_url_opener", return_value=_FakeOpener(payloads_res, include_content_length=False)
+            ),
+            mock.patch.object(ctl.time, "monotonic", side_effect=self._stepping_clock(0.2)),
+            contextlib.redirect_stdout(stdout),
+        ):
+            ctl.pull_asset(self.root / "d-res", "resources", env={}, progress_stream=stderr)
+        self.assertNotIn("unknown size", stdout.getvalue())
+        self.assertIn("100.0%", stderr.getvalue())
+
+        # Content-Length & API size omitted (admin-web) -> indeterminate mode.
+        release_no_size, payloads_no_size, _ = _build_remote_release(
+            web_src, "Ayupyon/NPPS4-web-management-frontend", "v1.2.3", include_sizes=False
+        )
+        stdout = io.StringIO()
+        stderr = _FakeProgressStream(tty=True, encoding="utf-8")
+        with (
+            mock.patch.object(ctl, "_http_get_json", return_value=release_no_size),
+            mock.patch.object(
+                ctl, "_build_url_opener", return_value=_FakeOpener(payloads_no_size, include_content_length=False)
+            ),
+            mock.patch.object(ctl.time, "monotonic", side_effect=self._stepping_clock(0.2)),
+            contextlib.redirect_stdout(stdout),
+        ):
+            ctl.pull_asset(self.root / "d-indet", "admin-web", env={}, progress_stream=stderr)
+        self.assertIn("total size unknown", stdout.getvalue())
+        self.assertIn("web-management-dist.zip (unknown size)", stdout.getvalue())
+        self.assertNotIn("%", stderr.getvalue())
+        self.assertNotIn("ETA", stderr.getvalue())
+        self.assertIn("/s", stderr.getvalue())
+
+        # Partial known sizes -> "total >= ... (some sizes unknown)".
+        extra = b"extra"
+        web_partial = _make_offline_web(self.root / "web-partial")
+        (web_partial / "notes.txt").write_bytes(extra)
+        checksums_path = web_partial / "SHA256SUMS"
+        checksums_path.write_text(
+            checksums_path.read_text(encoding="utf-8") + f"{_sha256(extra)}  notes.txt\n",
+            encoding="utf-8",
+        )
+        release_partial, payloads_partial, _ = _build_remote_release(
+            web_partial,
+            "Ayupyon/NPPS4-web-management-frontend",
+            "v1.2.3",
+            omit_size_for={"notes.txt"},
+        )
+        stdout = io.StringIO()
+        stderr = _FakeProgressStream(tty=False, encoding="utf-8")
+        with (
+            mock.patch.object(ctl, "_http_get_json", return_value=release_partial),
+            mock.patch.object(ctl, "_build_url_opener", return_value=_FakeOpener(payloads_partial)),
+            mock.patch.object(ctl.time, "monotonic", side_effect=self._stepping_clock(0.2)),
+            contextlib.redirect_stdout(stdout),
+        ):
+            ctl.pull_asset(self.root / "d-partial", "admin-web", env={}, progress_stream=stderr)
+        self.assertIn("total >= ", stdout.getvalue())
+        self.assertIn("(some sizes unknown)", stdout.getvalue())
+
+        # Content-Length overrides expected_size in _http_download.
+        dest = self.root / "cl-override.bin"
+        cl_opener = _FakeOpener({"https://api.github.com/file": b"abcd"}, include_content_length=True)
+        cl_stream = _FakeProgressStream(tty=True, encoding="utf-8")
+        with (
+            mock.patch.object(ctl, "_build_url_opener", return_value=cl_opener),
+            mock.patch.object(ctl.time, "monotonic", side_effect=self._stepping_clock(0.2)),
+        ):
+            ctl._http_download(
+                "https://api.github.com/file",
+                dest,
+                {},
+                expected_size=9999,
+                label="cl-override.bin",
+                emit_progress=True,
+                interactive=True,
+                progress_stream=cl_stream,
+            )
+        self.assertIn("4 B/4 B", cl_stream.getvalue())
+
+    def test_content_length_edge_cases_and_zero_byte_download(self):
+        bad_headers_cases = (
+            {"Content-Length": "0"},
+            {"Content-Length": "-1"},
+            {"Content-Length": "abc"},
+            {"Content-Length": "100, 100"},
+            {"Content-Length": "9999", "Transfer-Encoding": "chunked"},
+        )
+        for index, headers in enumerate(bad_headers_cases):
+            with self.subTest(headers=headers):
+                dest = self.root / f"bad-cl-{index}.bin"
+                opener = _FakeOpener(
+                    {"https://api.github.com/file": b"abcd"},
+                    headers_by_url={"https://api.github.com/file": headers},
+                )
+                stream = _FakeProgressStream(tty=True, encoding="utf-8")
+                with (
+                    mock.patch.object(ctl, "_build_url_opener", return_value=opener),
+                    mock.patch.object(ctl.time, "monotonic", side_effect=self._stepping_clock(0.2)),
+                ):
+                    digest, downloaded, _ = ctl._http_download(
+                        "https://api.github.com/file",
+                        dest,
+                        {},
+                        expected_size=4,
+                        label="file.bin",
+                        emit_progress=True,
+                        interactive=True,
+                        progress_stream=stream,
+                    )
+                self.assertEqual(digest, _sha256(b"abcd"))
+                self.assertEqual(downloaded, 4)
+                self.assertIn("4 B/4 B", stream.getvalue())
+
+        zero_dest = self.root / "empty.bin"
+        zero_opener = _FakeOpener({"https://api.github.com/empty": b""})
+        zero_stream = _FakeProgressStream(tty=True, encoding="utf-8")
+        with (
+            mock.patch.object(ctl, "_build_url_opener", return_value=zero_opener),
+            mock.patch.object(ctl.time, "monotonic", side_effect=self._stepping_clock(0.2)),
+        ):
+            digest, downloaded, _ = ctl._http_download(
+                "https://api.github.com/empty",
+                zero_dest,
+                {},
+                expected_size=0,
+                label="empty.bin",
+                emit_progress=True,
+                interactive=True,
+                progress_stream=zero_stream,
+            )
+        self.assertEqual(digest, _sha256(b""))
+        self.assertEqual(downloaded, 0)
+        self.assertIn("0 B", zero_stream.getvalue())
+
+    def test_http_download_cleanup_on_errors_and_existing_file(self):
+        # HTTPError, mid-stream OSError, and IncompleteRead unlink partial file and raise ControlError.
+        for label, error in (
+            ("http-error", urllib.error.HTTPError("https://api.github.com/f", 502, "Bad Gateway", {}, None)),
+            ("os-error", OSError("connection reset")),
+            ("incomplete", http.client.IncompleteRead(b"ab", 10)),
+        ):
+            with self.subTest(case=label):
+                dest = self.root / f"{label}.bin"
+
+                def fail_on_read(_url: str, _chunk: bytes, exc=error) -> None:
+                    raise exc
+
+                opener = _FakeOpener({"https://api.github.com/f": b"abcdef"}, on_read=fail_on_read)
+                stream = _FakeProgressStream(tty=True, encoding="utf-8")
+                with (
+                    mock.patch.object(ctl, "_build_url_opener", return_value=opener),
+                    mock.patch.object(ctl.time, "monotonic", side_effect=self._stepping_clock(0.2)),
+                    self.assertRaises(ctl.ControlError),
+                ):
+                    ctl._http_download(
+                        "https://api.github.com/f",
+                        dest,
+                        {},
+                        emit_progress=True,
+                        interactive=True,
+                        progress_stream=stream,
+                    )
+                self.assertFalse(dest.exists())
+
+        # abort() raising OSError still unlinks partial file.
+        dest_abort = self.root / "abort-error.bin"
+
+        def fail_mid(_url: str, _chunk: bytes) -> None:
+            raise OSError("boom")
+
+        with (
+            mock.patch.object(
+                ctl,
+                "_build_url_opener",
+                return_value=_FakeOpener({"https://api.github.com/f": b"abcdef"}, on_read=fail_mid),
+            ),
+            mock.patch.object(ctl._DownloadProgress, "abort", side_effect=OSError("broken pipe")),
+            self.assertRaises(ctl.ControlError),
+        ):
+            ctl._http_download(
+                "https://api.github.com/f",
+                dest_abort,
+                {},
+                emit_progress=True,
+                interactive=True,
+                progress_stream=_FakeProgressStream(tty=True),
+            )
+        self.assertFalse(dest_abort.exists())
+
+        # Existing destination causing FileExistsError must NOT be deleted.
+        existing = self.root / "already.bin"
+        existing.write_bytes(b"keep-me")
+        with (
+            mock.patch.object(
+                ctl,
+                "_build_url_opener",
+                return_value=_FakeOpener({"https://api.github.com/f": b"new-data"}),
+            ),
+            self.assertRaises(ctl.ControlError),
+        ):
+            ctl._http_download("https://api.github.com/f", existing, {})
+        self.assertTrue(existing.exists())
+        self.assertEqual(existing.read_bytes(), b"keep-me")
+
+    def test_narrow_terminal_clamps_line_and_preserves_speed(self):
+        # At cols=25 (width=24), full speed "128.0 KiB/s" must not have leading digits sliced.
+        clock = [0.0]
+
+        def monotonic() -> float:
+            return clock[0]
+
+        for cols, expected_token in ((50, "128.0 KiB/s"), (25, "128.0 KiB/s"), (15, "KiB/s")):
+            with self.subTest(columns=cols):
+                clock[0] = 0.0
+                stream = _FakeProgressStream(tty=True, encoding="utf-8")
+                with (
+                    mock.patch.object(ctl.time, "monotonic", side_effect=monotonic),
+                    mock.patch.object(
+                        ctl.shutil, "get_terminal_size", return_value=os.terminal_size((cols, 24))
+                    ),
+                ):
+                    progress = ctl._DownloadProgress(
+                        "[resources] [6/8] previews-shard-000.zip",
+                        1024 * 1024,
+                        stream=stream,
+                        interactive=True,
+                    )
+                    clock[0] = 1.0
+                    progress.update(128 * 1024)
+                    clock[0] = 2.0
+                    progress.finish()
+                frames = [part for part in stream.getvalue().rstrip("\n").split("\r") if part]
+                self.assertTrue(frames)
+                for frame in frames:
+                    self.assertLessEqual(ctl._display_width(frame), cols - 1)
+                self.assertIn(expected_token, frames[0])
+
+        # cols == 0 falls back to 80.
+        with mock.patch.object(ctl.shutil, "get_terminal_size", return_value=os.terminal_size((0, 0))):
+            self.assertEqual(ctl._terminal_columns(_FakeProgressStream(tty=True)), 80)
+
+        # CJK label clamps strictly by display width.
+        cjk_stream = _FakeProgressStream(tty=True, encoding="utf-8")
+        with (
+            mock.patch.object(ctl.time, "monotonic", side_effect=self._stepping_clock(0.2)),
+            mock.patch.object(ctl.shutil, "get_terminal_size", return_value=os.terminal_size((40, 24))),
+        ):
+            progress = ctl._DownloadProgress(
+                "[resources] [1/1] 资源包测试文件.zip",
+                1024 * 1024,
+                stream=cjk_stream,
+                interactive=True,
+            )
+            progress.update(256 * 1024)
+            progress.finish()
+        for frame in [part for part in cjk_stream.getvalue().rstrip("\n").split("\r") if part]:
+            self.assertLessEqual(ctl._display_width(frame), 39)
+
+    def test_fail_fast_missing_asset_and_streaming_sha256_mismatch(self):
+        # Missing bulk asset fails before any archive download begins.
+        res_src = _make_offline_resources(self.root / "res-missing", "v59.4.0-resources")
+        release_missing, payloads_missing, url_by_name = _build_remote_release(
+            res_src,
+            "Ayupyon/NPPS4-base-assets",
+            "v59.4.0-resources",
+            skip_assets={"previews-shard-000.zip"},
+        )
+        opener_missing = _FakeOpener(payloads_missing)
+        with (
+            mock.patch.object(ctl, "_http_get_json", return_value=release_missing),
+            mock.patch.object(ctl, "_build_url_opener", return_value=opener_missing),
+            self.assertRaisesRegex(ctl.ControlError, "Missing GitHub release asset: previews-shard-000.zip"),
+        ):
+            ctl.pull_asset(self.root / "d-missing", "resources", env={}, progress_stream=_FakeProgressStream(tty=False))
+        self.assertEqual(
+            opener_missing.requested_urls,
+            [url_by_name["SHA256SUMS"], url_by_name["manifest.json"]],
+        )
+
+        # Manifest SHA-256 mismatch against SHA256SUMS fails before bulk downloads.
+        res_bad_manifest = _make_offline_resources(self.root / "res-bad-manifest", "v59.4.0-resources")
+        manifest_data = json.loads((res_bad_manifest / "manifest.json").read_text(encoding="utf-8"))
+        manifest_data["modules"]["units"]["sha256"] = "0" * 64
+        bad_manifest_bytes = json.dumps(manifest_data).encode("utf-8")
+        (res_bad_manifest / "manifest.json").write_bytes(bad_manifest_bytes)
+        lines = []
+        for line in (res_bad_manifest / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+            if line.endswith("  manifest.json"):
+                lines.append(f"{_sha256(bad_manifest_bytes)}  manifest.json")
+            else:
+                lines.append(line)
+        (res_bad_manifest / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        rel_bm, payloads_bm, urls_bm = _build_remote_release(
+            res_bad_manifest, "Ayupyon/NPPS4-base-assets", "v59.4.0-resources"
+        )
+        opener_bm = _FakeOpener(payloads_bm)
+        with (
+            mock.patch.object(ctl, "_http_get_json", return_value=rel_bm),
+            mock.patch.object(ctl, "_build_url_opener", return_value=opener_bm),
+            self.assertRaisesRegex(ctl.ControlError, "Manifest size or SHA-256 mismatch: units-bundle.zip"),
+        ):
+            ctl.pull_asset(self.root / "d-bm", "resources", env={}, progress_stream=_FakeProgressStream(tty=False))
+        self.assertEqual(opener_bm.requested_urls, [urls_bm["SHA256SUMS"], urls_bm["manifest.json"]])
+
+        # Corrupt first archive stops immediately before requesting later archives.
+        res_corrupt = _make_offline_resources(self.root / "res-corrupt", "v59.4.0-resources")
+        rel_c, payloads_c, urls_c = _build_remote_release(
+            res_corrupt, "Ayupyon/NPPS4-base-assets", "v59.4.0-resources"
+        )
+        payloads_c[urls_c["units-bundle.zip"]] = b"corrupted-payload"
+        opener_c = _FakeOpener(payloads_c)
+        deploy_c = self.root / "d-corrupt"
+        with (
+            mock.patch.object(ctl, "_http_get_json", return_value=rel_c),
+            mock.patch.object(ctl, "_build_url_opener", return_value=opener_c),
+            self.assertRaisesRegex(ctl.ControlError, "SHA-256 mismatch for units-bundle.zip"),
+        ):
+            ctl.pull_asset(deploy_c, "resources", env={}, progress_stream=_FakeProgressStream(tty=False))
+        self.assertEqual(
+            opener_c.requested_urls,
+            [urls_c["SHA256SUMS"], urls_c["manifest.json"], urls_c["units-bundle.zip"]],
+        )
+        self.assertFalse((deploy_c / "resources" / "v59.4.0").exists())
+
+    def test_admin_web_fail_fast_checks(self):
+        # Missing archive referenced in SHA256SUMS fails before download.
+        web_src = _make_offline_web(self.root / "web-ff-missing")
+        extra = b"notes"
+        (web_src / "notes.txt").write_bytes(extra)
+        checksums = (web_src / "SHA256SUMS").read_text(encoding="utf-8") + f"{_sha256(extra)}  notes.txt\n"
+        (web_src / "SHA256SUMS").write_text(checksums, encoding="utf-8")
+        rel_miss, payloads_miss, urls_miss = _build_remote_release(
+            web_src,
+            "Ayupyon/NPPS4-web-management-frontend",
+            "v1.2.3",
+            skip_assets={"notes.txt"},
+        )
+        opener_miss = _FakeOpener(payloads_miss)
+        with (
+            mock.patch.object(ctl, "_http_get_json", return_value=rel_miss),
+            mock.patch.object(ctl, "_build_url_opener", return_value=opener_miss),
+            self.assertRaisesRegex(ctl.ControlError, "Missing GitHub release asset: notes.txt"),
+        ):
+            ctl.pull_asset(self.root / "d-web-miss", "admin-web", env={}, progress_stream=_FakeProgressStream(tty=False))
+        self.assertEqual(opener_miss.requested_urls, [urls_miss["SHA256SUMS"], urls_miss["manifest.json"]])
+
+        # manifest.json mismatch against SHA256SUMS fails before downloading ZIP.
+        web_bad_manifest = _make_offline_web(self.root / "web-ff-manifest")
+        manifest = json.loads((web_bad_manifest / "manifest.json").read_text(encoding="utf-8"))
+        manifest["sha256"] = "0" * 64
+        bad_manifest = json.dumps(manifest).encode("utf-8")
+        (web_bad_manifest / "manifest.json").write_bytes(bad_manifest)
+        lines = [
+            f"{_sha256(bad_manifest)}  manifest.json" if line.endswith("  manifest.json") else line
+            for line in (web_bad_manifest / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+        ]
+        (web_bad_manifest / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        rel_bm, payloads_bm, urls_bm = _build_remote_release(
+            web_bad_manifest, "Ayupyon/NPPS4-web-management-frontend", "v1.2.3"
+        )
+        opener_bm = _FakeOpener(payloads_bm)
+        with (
+            mock.patch.object(ctl, "_http_get_json", return_value=rel_bm),
+            mock.patch.object(ctl, "_build_url_opener", return_value=opener_bm),
+            self.assertRaisesRegex(ctl.ControlError, "admin-web manifest sha256 does not match ZIP archive"),
+        ):
+            ctl.pull_asset(self.root / "d-web-bm", "admin-web", env={}, progress_stream=_FakeProgressStream(tty=False))
+        self.assertEqual(opener_bm.requested_urls, [urls_bm["SHA256SUMS"], urls_bm["manifest.json"]])
+
+        # Corrupt ZIP stops immediately before requesting trailing notes.txt.
+        rel_c, payloads_c, urls_c = _build_remote_release(
+            web_src, "Ayupyon/NPPS4-web-management-frontend", "v1.2.3"
+        )
+        payloads_c[urls_c["web-management-dist.zip"]] = b"corrupt-zip"
+        opener_c = _FakeOpener(payloads_c)
+        with (
+            mock.patch.object(ctl, "_http_get_json", return_value=rel_c),
+            mock.patch.object(ctl, "_build_url_opener", return_value=opener_c),
+            self.assertRaisesRegex(ctl.ControlError, "SHA-256 mismatch for web-management-dist.zip"),
+        ):
+            ctl.pull_asset(self.root / "d-web-c", "admin-web", env={}, progress_stream=_FakeProgressStream(tty=False))
+        self.assertEqual(
+            opener_c.requested_urls,
+            [urls_c["SHA256SUMS"], urls_c["manifest.json"], urls_c["web-management-dist.zip"]],
+        )
+
+    def test_keyboard_interrupt_cleans_partial_file_and_exits_130(self):
+        webp_like = random.Random(1).randbytes(140 * 1024)
+        src = _make_offline_web(self.root / "web-int", index_html=webp_like)
+        release, payloads, urls = _build_remote_release(
+            src, "Ayupyon/NPPS4-web-management-frontend", "v1.2.3"
+        )
+        reads = [0]
+
+        def interrupt_on_second_chunk(url: str, _chunk: bytes) -> None:
+            if url == urls["web-management-dist.zip"]:
+                reads[0] += 1
+                if reads[0] >= 2:
+                    raise KeyboardInterrupt()
+
+        opener = _FakeOpener(payloads, on_read=interrupt_on_second_chunk)
+        stderr = _FakeProgressStream(tty=True, encoding="utf-8")
+        with (
+            mock.patch.object(ctl, "_http_get_json", return_value=release),
+            mock.patch.object(ctl, "_build_url_opener", return_value=opener),
+            mock.patch.object(ctl.time, "monotonic", side_effect=self._stepping_clock(0.2)),
+            mock.patch.object(ctl, "load_effective_env", return_value={}),
+            contextlib.redirect_stderr(stderr),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            code = ctl.run(["assets", "pull", "admin-web"], deploy_dir=self.deploy)
+
+        self.assertEqual(code, 130)
+        err = stderr.getvalue()
+        self.assertIn("\r", err)
+        self.assertTrue(err.endswith("\nnpps4-ctl: interrupted\n"))
+        self.assertFalse((self.deploy / "admin-web" / "v1.2.3").exists())
+        self.assertEqual(list((self.deploy / "admin-web").glob(".downloads-*")), [])
+
+    def test_offline_pull_and_cache_reuse_emit_no_remote_progress(self):
+        src = _make_offline_resources(self.root / "offline-res", "v59.4.0-resources")
+        stdout = io.StringIO()
+        stderr = _FakeProgressStream(tty=True, encoding="utf-8")
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            ctl.pull_asset(self.deploy, "resources", from_dir=src)
+            ctl.pull_asset(self.deploy, "resources", version="v59.4.0")
+        out = stdout.getvalue()
+        err = stderr.getvalue()
+        for forbidden in (
+            "Resolving release",
+            "Fetching release metadata",
+            "to download",
+            "Downloaded ",
+            "Extracting and validating",
+        ):
+            self.assertNotIn(forbidden, out)
+        self.assertNotIn("\r", err)
+        self.assertNotIn("/s", err)
 
 
 class CaddyRoutingTest(unittest.TestCase):
