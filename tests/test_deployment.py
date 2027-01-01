@@ -194,6 +194,84 @@ class ComposeConfigTest(unittest.TestCase):
         self.assertNotIn("/srv/runtime", caddy_mounts)
         self.assertEqual(len(services["caddy"]["ports"]), 1)
 
+    def test_compose_bypasses_proxy_for_internal_services_and_healthchecks(self):
+        binary = shutil.which("docker")
+        if not binary:
+            self.skipTest("Docker is not installed")
+        version = subprocess.run([binary, "compose", "version"], capture_output=True, text=True, check=False)
+        if version.returncode != 0:
+            self.skipTest("Docker Compose plugin is not available")
+        env = dict(
+            os.environ,
+            SERVER_IMAGE="npps4:staging",
+            ACTIVE_RESOURCES_DIR="./resources/staging",
+            ACTIVE_ADMIN_WEB_DIR="./admin-web/staging",
+            HTTP_PROXY="http://172.17.0.1:7890",
+            http_proxy="http://172.17.0.1:7890",
+            HTTPS_PROXY="http://172.17.0.1:7890",
+            https_proxy="http://172.17.0.1:7890",
+            ALL_PROXY="socks5://172.17.0.1:7890",
+            all_proxy="socks5://172.17.0.1:7890",
+            FTP_PROXY="http://172.17.0.1:7890",
+            ftp_proxy="http://172.17.0.1:7890",
+            NO_PROXY="localhost,127.0.0.1",
+            no_proxy="localhost,127.0.0.1",
+        )
+        result = subprocess.run(
+            [binary, "compose", "-f", "docker-compose.yml", "--profile", "temp-tunnel", "config", "--format", "json"],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        services = json.loads(result.stdout)["services"]
+        proxy_keys = (
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "FTP_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "ftp_proxy",
+            "no_proxy",
+        )
+        caddy_env = services["caddy"]["environment"]
+        for key in proxy_keys:
+            self.assertIn(key, caddy_env, f"caddy missing {key}")
+            self.assertEqual(caddy_env[key], "", f"caddy did not clear {key}")
+
+        for service_name in ("npps4", "admin-api"):
+            service_env = services[service_name]["environment"]
+            for key in proxy_keys:
+                self.assertNotIn(key, service_env, f"{service_name} unexpectedly defines {key}")
+
+        caddy_health = " ".join(services["caddy"]["healthcheck"]["test"])
+        self.assertIn("wget -Y off -qO /dev/null http://127.0.0.1:$$CADDY_PORT/__caddy_health", caddy_health)
+
+        npps4_health = " ".join(services["npps4"]["healthcheck"]["test"])
+        self.assertIn("--noproxy '*' --output /dev/null http://127.0.0.1:51376/server_info.json", npps4_health)
+        self.assertIn("--noproxy '*' --output /dev/null http://127.0.0.1:51376/event-health", npps4_health)
+
+        admin_health = " ".join(services["admin-api"]["healthcheck"]["test"])
+        self.assertIn("--noproxy '*' --output /dev/null http://127.0.0.1:$$ADMIN_API_PORT/api/v1/health", admin_health)
+
+        tunnel_env = services["tunnel"]["environment"]
+        for key in (
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ):
+            self.assertEqual(tunnel_env[key], env[key], f"tunnel did not preserve {key}")
+
 
 class AssetsManagementTest(unittest.TestCase):
     def setUp(self):
