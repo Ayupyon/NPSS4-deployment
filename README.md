@@ -46,6 +46,9 @@ python3 npps4-ctl.py assets pull admin-web --version v1.2.3 --from-dir /path/to/
 # 仅下载不切换当前生效版本
 python3 npps4-ctl.py assets pull resources --version v59.4.0 --no-activate
 
+# 关闭动态进度条（保留待下载清单、汇总与阶段日志）
+python3 npps4-ctl.py assets pull resources --no-progress
+
 # 查看本地版本与当前生效版本
 python3 npps4-ctl.py assets list
 
@@ -59,6 +62,7 @@ python3 npps4-ctl.py assets prune all --keep 2
 ```
 
 - **完整性与去重**：正式版校验 `SHA256SUMS`、`manifest.json`（`schema_version == 2` 及 `release_tag`）、ZIP 安全性（禁穿越/软链接/重复成员/文件目录冲突）、预览分片文件清单与 SHA-256、5 个 SQLite DB `PRAGMA quick_check`（以及 `admin-web/index.html`）。跨版本相同 SHA-256 的解压预览 WebP 优先通过硬链接去重，`EXDEV` 或不支持时自动回退复制。
+- **远端拉取日志与进度**：从 GitHub 拉取未缓存版本时，脚本会先静默获取并校验 `SHA256SUMS` 与 `manifest.json`，再在 `stdout` 输出精确的待下载文件清单、总大小、下载汇总与阶段提示，并在 `stderr` 输出逐文件实时进度条、速度与 ETA（流式计算 SHA-256 并 fail-fast 校验）。若缺少文件大小则显示 `unknown size` 并降级为无百分比/ETA 的不确定进度；非 TTY 终端、`TERM=dumb` 或传入 `--no-progress` 时降级为每个文件完成时输出一行干净日志；`Ctrl+C` 中断时清理未完成临时文件并以退出码 `130` 退出；省略 `--version` 且最新远端版本已本地缓存时仍会先打印版本解析提示再复用本地版本。离线 `--from-dir` 导入不受影响。
 - **`releases/latest` 校验**：不传 `--version` 时拒绝草稿、预发布或不符合命名规则的标签（`resources` 必须为 `vX.Y.Z-resources`，`admin-web` 必须为 `vX.Y.Z`）。
 - **已存在版本复用**：目标版本目录已存在且通过校验时直接复用不重复下载；若目录校验失败则直接报错中止。
 
