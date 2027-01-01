@@ -275,6 +275,17 @@ class ControlScriptTest(unittest.TestCase):
         )
         self.assertEqual(self.run_ctl_inprocess("status"), 0)
 
+    def test_assets_pull_passes_no_progress_flag(self):
+        with mock.patch.object(ctl, "pull_asset") as pull_mock:
+            self.assertEqual(self.run_ctl_inprocess("assets", "pull", "resources", "--no-progress"), 0)
+            self.assertEqual(pull_mock.call_count, 1)
+            self.assertFalse(pull_mock.call_args.kwargs["show_progress"])
+
+            pull_mock.reset_mock()
+            self.assertEqual(self.run_ctl_inprocess("assets", "pull", "admin-web"), 0)
+            self.assertEqual(pull_mock.call_count, 1)
+            self.assertTrue(pull_mock.call_args.kwargs["show_progress"])
+
 
 if __name__ == "__main__":
     unittest.main()
