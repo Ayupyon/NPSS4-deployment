@@ -7,12 +7,25 @@
 ```bash
 mkdir -p config keys data runtime
 cp .env.example .env
-cp config.sample.toml config/config.toml
 ```
 
 - **`.env`**：参考 [`.env.example`](.env.example)。`SERVER_IMAGE` 接受任意非空镜像引用（例如 `ghcr.io/ayupyon/npps4:v1.2.3` 或 `npps4:staging`）；也可设置 `SERVER_IMAGE_FILE` 指向本地导出的 `.tar`/`.tar.gz`/`.tgz` 镜像包。资源仓库默认分别为 `Ayupyon/NPPS4-base-assets` 与 `Ayupyon/NPPS4-web-management-frontend`（可通过 `BASE_ASSETS_REPO`、`WEB_REPO` 覆盖），可选 `GITHUB_TOKEN` 与 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` 供 `assets pull` 和隧道使用。
-- **`config/config.toml`**：保持样例中的 `[static_assets]` 路径不变；设置独立的 `[main].secret_key`；将私钥放到 `keys/server_private_key.pem` 并保持 `[main].server_private_key = "/keys/server_private_key.pem"`。加密私钥可通过 `NPPS_KEY_PASSWORD` 或 `server_private_key_password` 提供口令（空的 `NPPS_KEY_PASSWORD=""` 会回退使用 `config.toml` 中的口令）。
-- **主数据**：样例使用 `[download] backend = "none"`，需将匹配版本的客户端主数据库置于 `data/db/59.4/`（或 `data/db/`）。
+- **`config/config.toml`**：参考 `server` 仓库的 `config.sample.toml` 与配置文档编写（设置独立的 `[main].secret_key`、`[admin_api]` 凭据及数据库/下载配置），并将私钥放在 `keys/` 下。加密私钥可通过 `NPPS_KEY_PASSWORD` 或 `server_private_key_password` 提供口令（空的 `NPPS_KEY_PASSWORD=""` 会回退使用 `config.toml` 中的口令）。容器挂载路径与启动预检要求以下路径约定：
+
+```toml
+[main]
+data_directory = "/app/data"
+server_private_key = "/keys/server_private_key.pem"
+
+[static_assets]
+base_dir = "/srv/resources"
+overlay_db = "/app/data/overlays.sqlite"
+compiled_dir = "/runtime/compiled"
+npps4_health_url = "http://npps4:51376/event-health"
+public_asset_base_url = "/game-assets"
+```
+
+- **主数据**：若使用 `[download] backend = "none"`，需将匹配版本的客户端主数据库置于 `data/db/59.4/`（或 `data/db/`）。
 
 ## 管理宿主机资源
 
