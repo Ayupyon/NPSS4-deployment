@@ -8,6 +8,18 @@ x-proxy-env: &proxy-env
   all_proxy: "${ALL_PROXY:-}"
   no_proxy: "${NO_PROXY:-localhost,127.0.0.1,::1,npps4,admin-api,caddy}"
 
+x-no-proxy-env: &no-proxy-env
+  HTTP_PROXY: ""
+  HTTPS_PROXY: ""
+  ALL_PROXY: ""
+  FTP_PROXY: ""
+  NO_PROXY: ""
+  http_proxy: ""
+  https_proxy: ""
+  all_proxy: ""
+  ftp_proxy: ""
+  no_proxy: ""
+
 services:
   npps4:
     image: "${SERVER_IMAGE:?Set SERVER_IMAGE or pass --image / --image-file}"
@@ -29,7 +41,7 @@ services:
       test:
         [
           "CMD-SHELL",
-          "curl -q --fail --silent --max-time 3 --output /dev/null http://127.0.0.1:51376/server_info.json && curl -q --fail --silent --max-time 3 --output /dev/null http://127.0.0.1:51376/event-health",
+          "curl -q --fail --silent --max-time 3 --noproxy '*' --output /dev/null http://127.0.0.1:51376/server_info.json && curl -q --fail --silent --max-time 3 --noproxy '*' --output /dev/null http://127.0.0.1:51376/event-health",
         ]
       interval: 5s
       timeout: 8s
@@ -69,7 +81,7 @@ services:
       - "${ACTIVE_RESOURCES_DIR:?Run python3 npps4-ctl.py assets pull or assets use first}:/srv/resources:ro"
       - compiled_assets:/runtime/compiled
     healthcheck:
-      test: ["CMD-SHELL", "curl -q --fail --silent --max-time 3 --output /dev/null http://127.0.0.1:$$ADMIN_API_PORT/api/v1/health"]
+      test: ["CMD-SHELL", "curl -q --fail --silent --max-time 3 --noproxy '*' --output /dev/null http://127.0.0.1:$$ADMIN_API_PORT/api/v1/health"]
       interval: 5s
       timeout: 4s
       retries: 3
@@ -85,6 +97,7 @@ services:
       admin-api:
         condition: service_healthy
     environment:
+      <<: *no-proxy-env
       CADDY_PORT: "${CADDY_PORT:-8080}"
       CADDY_TUNNEL_PORT: "${CADDY_TUNNEL_PORT:-8081}"
       ADMIN_API_PORT: "${ADMIN_API_PORT:-51377}"
@@ -96,7 +109,7 @@ services:
     ports:
       - "${CADDY_BIND_HOST:-127.0.0.1}:${CADDY_HOST_PORT:-8080}:${CADDY_PORT:-8080}"
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO /dev/null http://127.0.0.1:$$CADDY_PORT/__caddy_health"]
+      test: ["CMD-SHELL", "wget -Y off -qO /dev/null http://127.0.0.1:$$CADDY_PORT/__caddy_health"]
       interval: 5s
       timeout: 3s
       retries: 3
