@@ -1,121 +1,118 @@
 # NPPS4 Docker Compose 部署指南
 
-在本目录使用 Docker Compose v2 和 Linux 容器。先准备本地配置、密钥和游戏数据，再用控制脚本安装两个指定版本的发布包。`assets-init` 与游戏服、Admin API 共用服务端镜像。初始化完成后由 Caddy 提供统一入口。部署不轮询远端配置或版本，也不挂载 Docker 套接字。
-
-## 从旧部署迁移
-
-新装可直接从[准备本地文件](#准备本地文件)开始。已有实例请安排维护窗口，先在隔离环境用备份副本演练。
-
-1. 记录旧 Compose 项目名、镜像、配置和资源版本。暂停写入，能访问本地覆盖后台时先下载 SQLite 热备。妥善保存玩家数据库、活动记录、源素材、`.env`、`config/`、`keys/`、`data/` 和 `runtime/`，包括 `event-stops.json`。外部数据库需单独备份。使用数据库的在线备份功能，或停服后复制完整文件集，避免遗漏 SQLite 的 WAL 数据。
-2. 在**原部署目录**用原项目名和原 Compose 配置运行 `docker compose --profile temp-tunnel down --remove-orphans`，保留卷。先核对项目范围，避免影响其他服务。若旧编排已被替换，用 `docker compose ls -a` 和 `docker ps -a` 查明旧项目及其容器，在原配置副本下按原项目名关停。核对旧的配置、资源、前端轮询容器和镜像更新容器均已退出且不会自动恢复。新控制脚本的 `stop` 只管理当前编排，无法代替这一步。
-3. 保留旧目录、卷及备份，另建新版部署目录。按新样例逐项迁移配置、兼容数据和密钥。旧的 `static_assets.dir` 和 `[static_assets.github]` 会导致启动失败。不要沿用旧重启令牌或将旧资源卷当作发布缓存。核对已有自定义内容是否已保存到本地覆盖库，初始化不会从旧仓库导入编辑记录。
+本目录使用 Docker Compose v2（Linux 容器）和基于 Python 3.11+ 标准库的单文件跨平台控制脚本 [`npps4-ctl.py`](npps4-ctl.py)，编排 `npps4`、`admin-api`、`caddy` 及可选 `tunnel` 服务。宿主机通过 `resources/`、`admin-web/` 与 `current.json` 管理静态资源版本；`npps4` 在覆盖编译切换 `compiled/current` 后零重启原生热生效，并由内部 `/event-health` 自检与编译器回滚兜底。
 
 ## 准备本地文件
-
-首次安装在空目录结构下复制样例。已有同名文件时请先比对，避免覆盖。
 
 ```bash
 mkdir -p config keys data runtime
 cp .env.example .env
-cp config.sample.toml config/config.toml
 ```
 
-```powershell
-New-Item -ItemType Directory -Path config,keys,data,runtime -Force
-Copy-Item .env.example .env
-Copy-Item config.sample.toml config/config.toml
+- **`.env`**：参考 [`.env.example`](.env.example)。`SERVER_IMAGE` 接受任意非空镜像引用（例如 `ghcr.io/ayupyon/npps4:v1.2.3` 或 `npps4:staging`）；也可设置 `SERVER_IMAGE_FILE` 指向本地导出的 `.tar`/`.tar.gz`/`.tgz` 镜像包。资源仓库默认分别为 `Ayupyon/NPPS4-base-assets` 与 `Ayupyon/NPPS4-web-management-frontend`（可通过 `BASE_ASSETS_REPO`、`WEB_REPO` 覆盖），可选 `GITHUB_TOKEN` 与 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` 供 `assets pull` 和隧道使用。
+- **`config/config.toml`**：参考 `server` 仓库的 `config.sample.toml` 与配置文档编写（设置独立的 `[main].secret_key`、`[admin_api]` 凭据及数据库/下载配置），并将私钥放在 `keys/` 下。加密私钥可通过 `NPPS_KEY_PASSWORD` 或 `server_private_key_password` 提供口令（空的 `NPPS_KEY_PASSWORD=""` 会回退使用 `config.toml` 中的口令）。容器挂载路径与启动预检要求以下路径约定：
+
+```toml
+[main]
+data_directory = "/app/data"
+server_private_key = "/keys/server_private_key.pem"
+
+[static_assets]
+base_dir = "/srv/resources"
+overlay_db = "/app/data/overlays.sqlite"
+compiled_dir = "/runtime/compiled"
+npps4_health_url = "http://npps4:51376/event-health"
+public_asset_base_url = "/game-assets"
 ```
 
-### 指定已发布的版本
+- **主数据**：若使用 `[download] backend = "none"`，需将匹配版本的客户端主数据库置于 `data/db/59.4/`（或 `data/db/`）。
 
-编辑 [`.env.example`](.env.example) 的本地副本 `.env`。**先确认三个版本已发布、可获取且彼此兼容**。应用版本留空，不能直接启动。若尚无兼容的应用版本，请等待发布。资源标签与应用标签分别选取，不能相互替代。
+## 管理宿主机资源
 
-| 设置 | 要填写的内容 |
-| --- | --- |
-| `SERVER_IMAGE` | 完整服务端镜像引用，须以 `:vX.Y.Z` 结尾，支持本地覆盖、初始化命令和所需活动修正。私有镜像需要在执行 Docker 的账户下先登录镜像仓库。 |
-| `BASE_ASSETS_TAG` | `NPPS4-base-assets` 的 `vX.Y.Z-resources`，样例为 `v59.4.0-resources`。客户端构建包不能用作游戏服基线。 |
-| `WEB_TAG` | 与所选 Admin API 兼容的 `web-management` 发布标签 `vX.Y.Z`，构建路径须为 `/admin/`。 |
-| `STATIC_ASSETS_DIR` | 默认 `release_cache`（Docker 命名卷），也可改为支持 POSIX 文件锁、符号链接和硬链接的宿主机目录（如 `./assets`）。挂载到 `/srv/release-cache`，同时承载运行缓存与约定离线目录。 |
-| `ALLOW_ONLINE_INSTALL` | 默认 `true`。目标版本既未在缓存中完整安装、也未在 `offline/` 下提供离线包时，是否允许联网下载。设为 `false` 时缺失即直接报错。 |
-| `BASE_ASSETS_REPO`、`WEB_REPO` | 可选的 GitHub 仓库标识（`owner/repo`），仅在 `ALLOW_ONLINE_INSTALL=true` 且需要联网下载时生效；留空分别默认使用 `Ayupyon/NPPS4-base-assets` 和 `Ayupyon/NPPS4-web-management-frontend`。 |
-| `GITHUB_TOKEN` | 可选的发布附件读取凭据，仅传给 `assets-init`。镜像仓库登录另行处理。 |
-| `CADDY_BIND_HOST`、`CADDY_HOST_PORT` | 唯一对外暴露的网关绑定地址与端口，默认 `127.0.0.1` 和 `8080`。 |
-| `NPPS4_WORKER`、`NPPS_KEY_PASSWORD` | 游戏服 worker 数（默认 `1`）与可选的 RSA 私钥口令。 |
-| `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` | 按需配置发布包下载与隧道的代理，保留本机和容器内服务的直连例外。Docker 引擎拉取镜像的代理单独配置。 |
-
-三个数字段除单个零外均不得有前导零。不要使用滚动标签、分支、预发布后缀或镜像摘要替代精确标签。保存已验证的版本组合及其原始附件，以便恢复。内部端口（`ADMIN_API_PORT`、`CADDY_PORT`、`CADDY_TUNNEL_PORT`）、优雅退出超时（`GRACEFUL_STOP_TIMEOUT`、`NPPS4_STOP_GRACE_PERIOD`）以及隧道参数（`TUNNEL_READY_TIMEOUT`、`CLOUDFLARED_PROTOCOL`）已保留默认值，仅在特殊排障时按需写入 `.env` 覆盖。
-
-### 配置、私钥与主数据
-
-- 编辑 [配置样例](config.sample.toml) 的本地副本 `config/config.toml`。`[main]` 中设置独立的 `secret_key`，迁移时保留原值。将与客户端公钥匹配的 RSA 私钥放在 `keys/server_private_key.pem`，`server_private_key` 使用容器绝对路径 `/keys/server_private_key.pem`。不得使用镜像内置默认密钥、公钥或解析后指向 `/keys` 之外的文件。加密私钥可通过 `NPPS_KEY_PASSWORD` 提供口令。
-- 在 `[admin_api]` 填入 `admin_password_hash`，可在已安装依赖的服务端源码目录运行 `python scripts/set_admin_password.py` 交互生成。使用固定的随机 `session_secret` 保持重载后的会话。仅通过 HTTPS 访问时设置 `cookie_secure = true`。限制本地文件与备份的访问权限，不要提交实际配置、数据或凭据。
-- 保持样例中的 `[static_assets]` 路径和健康检查地址。玩家库默认是 `data/main.sqlite3`，独立覆盖库是 `data/overlays.sqlite`。若使用外部数据库，请核对 `[database].url`、容器网络与驱动可用性。
-- 样例使用 `[download] backend = "none"`，不会自动下载其余 59.4 游戏主数据。将匹配版本的 `achievement.db_`、`effort.db_`、`exchange.db_`、`game_mater.db_`、`museum.db_`、`scenario.db_`、`subscenario.db_` 等置于宿主机 `data/db/59.4/`（容器 `/app/data/db/59.4/`），也可从 `data/db/` 回退读取。需要其他下载功能时配置可用的 `[download]` 后端。资源基线仅覆盖部分游戏数据，配置预检不会验证这些数据库是否齐全。
-
-## 缓存与离线预检
-
-`STATIC_ASSETS_DIR=release_cache` 使用默认命名卷。需要在宿主机检查文件或放置离线包时，改用 `STATIC_ASSETS_DIR=./assets`，并在支持 POSIX 文件锁、符号链接和硬链接的文件系统上运行。`runtime/` 同样需要支持文件锁和符号链接。两种模式都挂载到 `/srv/release-cache`，仅初始化容器可写。切换挂载方式时需重新初始化。
-
-- `base-assets/` 和 `web/` 各自保存 `releases/`、`current` 和有历史时的 `.previous-1`。每棵树保留两个版本。相同 SHA-256 的**解压后预览 WebP 文件**在同一文件系统中复用硬链接，跨设备时可回退复制。分片 ZIP 只是传输格式。
-- 初始化会按以下顺序自动解析每一棵发布树（即使离线也要填写匹配版本的标签）：
-  1. **复用已安装版本**：若 `releases/<TAG>` 已存在且通过完整性校验（无内部符号链接、清单版本匹配、预览分片文件齐全、SQLite `quick_check` 通过），直接激活 `current` 并跳过下载/解压。
-  2. **离线包安装**：否则检查 `<STATIC_ASSETS_DIR>/offline/base-assets/` 或 `<STATIC_ASSETS_DIR>/offline/web/` 是否为非空目录，若是则通过 `--from-dir` 校验并安装。基线离线目录需包含 `SHA256SUMS`、`manifest.json`、四个模块包和全部预览分片；前端离线目录需包含单个 `web-management-dist.zip`（根目录有 `index.html`）、`manifest.json` 和 `SHA256SUMS`。
-  3. **在线下载**：若前两者均未命中，仅在 `ALLOW_ONLINE_INSTALL=true` 时联网拉取（未填 `*_REPO` 时使用默认官方仓库）；设为 `false` 则直接报错退出。
-
-```dotenv
-STATIC_ASSETS_DIR=./assets
-ALLOW_ONLINE_INSTALL=false
-```
-
-在已具备 Docker 权限的终端执行以下只检查输入的命令。离线环境须预先备好所选服务端镜像和 `caddy:2-alpine`。预检检查版本格式、来源路径或仓库标识、本地配置和密钥，不会下载、验证附件内容或切换缓存。
+`assets` 子命令仅在宿主机维护资源目录，无需 Docker 环境，不影响其他子命令管理的 Docker 容器状态。首次操作会自动创建各目录下的 `.gitignore`（内容 `*`）并原子写入 `current.json`（含 `active`、`release_tag`、`source`、`updated_at`）；切换版本后执行 `restart` 使容器挂载生效。
 
 ```bash
-docker compose config --quiet
-docker compose run --rm --no-deps --pull never -T assets-init --validate-only
+# 从 GitHub releases/latest 拉取并校验两个仓库的正式版（默认同时激活）
+python3 npps4-ctl.py assets pull
+
+# 指定单个目标与版本（resources 同时兼容 v59.4.0 和 v59.4.0-resources，统一落盘到 resources/v59.4.0/）
+python3 npps4-ctl.py assets pull resources --version v59.4.0-resources
+python3 npps4-ctl.py assets pull admin-web --version v1.2.3
+
+# 离线目录导入（resources 可自动从 manifest.json 推导版本；admin-web 需显式传 --version）
+python3 npps4-ctl.py assets pull resources --from-dir /path/to/v59.4.0-resources
+python3 npps4-ctl.py assets pull admin-web --version v1.2.3 --from-dir /path/to/web-release
+
+# 仅下载不切换当前生效版本
+python3 npps4-ctl.py assets pull resources --version v59.4.0 --no-activate
+
+# 查看本地版本与当前生效版本
+python3 npps4-ctl.py assets list
+
+# 切换版本或 staging 目录
+python3 npps4-ctl.py assets use resources v59.4.0
+python3 npps4-ctl.py assets use resources staging
+python3 npps4-ctl.py assets use admin-web staging
+
+# 手动清理旧版本（始终保护当前生效版本与 staging）
+python3 npps4-ctl.py assets prune all --keep 2
 ```
 
-如需在切换前完整验证附件，请使用**独立的部署目录、项目名、缓存和运行目录**，在该副本中运行 `docker compose run --rm --no-deps --pull never -T assets-init`。它会实际安装两个包并写入令牌。不要对在线实例直接运行该命令。
+- **完整性与去重**：正式版校验 `SHA256SUMS`、`manifest.json`（`schema_version == 2` 及 `release_tag`）、ZIP 安全性（禁穿越/软链接/重复成员/文件目录冲突）、预览分片文件清单与 SHA-256、5 个 SQLite DB `PRAGMA quick_check`（以及 `admin-web/index.html`）。跨版本相同 SHA-256 的解压预览 WebP 优先通过硬链接去重，`EXDEV` 或不支持时自动回退复制。
+- **`releases/latest` 校验**：不传 `--version` 时拒绝草稿、预发布或不符合命名规则的标签（`resources` 必须为 `vX.Y.Z-resources`，`admin-web` 必须为 `vX.Y.Z`）。
+- **已存在版本复用**：目标版本目录已存在且通过校验时直接复用不重复下载；若目录校验失败则直接报错中止。
 
-## 启停和维护
+## `staging` 开发测试流程
 
-在部署目录选择对应平台的命令。Bash 默认使用 `sudo`，已有 Docker 权限时可加 `--no-sudo`。PowerShell 直接调用 Docker。
+1. 将开发中资源分别放入 `deploy/resources/staging/`（含 `units/`、`items/`、`songs/`、`events/` 及 5 个 SQLite DB；不要求 `manifest.json` 匹配发布标签）与 `deploy/admin-web/staging/`（含非空 `index.html`）。
+2. 执行 `python3 npps4-ctl.py assets use resources staging` 与 `python3 npps4-ctl.py assets use admin-web staging`。
+3. 结合下方本地镜像导包命令启动或重启服务即可验证。
 
-| 用途 | Bash | PowerShell |
-| --- | --- | --- |
-| 首次启动 | `./npps4-ctl.sh start` | `.\npps4-ctl.ps1 start` |
-| 检查服务与应用状态 | `./npps4-ctl.sh status` | `.\npps4-ctl.ps1 status` |
-| 跟踪游戏服日志 | `./npps4-ctl.sh logs npps4 -f` | `.\npps4-ctl.ps1 logs npps4 -Follow` |
-| 重载配置 | `./npps4-ctl.sh reload` | `.\npps4-ctl.ps1 reload` |
-| 安装版本并重启 | `./npps4-ctl.sh restart` | `.\npps4-ctl.ps1 restart` |
-| 停止整套服务和隧道 | `./npps4-ctl.sh stop` | `.\npps4-ctl.ps1 stop` |
+## 本地构建服务端镜像并导包测试
 
-`start` 和 `restart` 都会拉取缺失的镜像，预检通过后停止 Caddy、Admin API 和游戏服，依次校验/激活或安装基线和前端，再按游戏服、Admin API、Caddy 的顺序启动并等待健康检查。每个服务最多等待 180 秒。若目标版本已在缓存中完整安装，重启会直接复用而无需再次联网或保留离线包；若需安装新版本或缓存缺失，则需在 `offline/` 提供离线包或启用 `ALLOW_ONLINE_INSTALL=true`。脚本用临时容器执行初始化，诊断时请保留终端输出。
+在 `server/` 仓库使用 `scripts/build_image.py` 构建并验证单平台镜像包：
 
-- 仅改本地 TOML 或密钥文件时使用 `reload`。脚本用本地镜像重新验证输入，更新 `runtime/restart.token` 第一行，保留第二行的编译版本。两个后端会重新加载。命令返回后再核实健康状态。改动 `.env`、镜像、挂载或发布标签时使用 `restart`。
-- 管理后台的「应用变更」会编译服务端暂存内容。涉及游戏玩法的变更通过令牌第二行触发游戏服优雅重载，Admin API 继续处理请求。仅 Global Apply 期间的游戏健康校验失败会触发编译器回退。`runtime/compiled/apply-status.json` 记录应用状态，`runtime/event-stops.json` 供两个后端共享。
-- 日志可指定 `npps4`、`admin-api`、`assets-init`、`caddy` 或 `tunnel`。默认 `NPPS4_WORKER=1`，进程优雅退出等待 `GRACEFUL_STOP_TIMEOUT=15` 秒，容器停止宽限期 `NPPS4_STOP_GRACE_PERIOD=30s`。为容器预留足够的退出时间。
+```bash
+# 在开发机（server/ 目录）：构建 → 容器级冒烟测试 → 原子导出 gzip 归档
+python3 scripts/build_image.py --output dist/npps4-staging.tar.gz --smoke-test
+```
 
-## 访问和验收
+将 `dist/npps4-staging.tar.gz` 传到部署机后：
 
-默认仅通过 Caddy 暴露单个宿主机入口 `127.0.0.1:8080`，由 `CADDY_BIND_HOST` 和 `CADDY_HOST_PORT` 控制。`npps4` 和 `admin-api` 均仅在容器内网通信，不直接映射宿主机端口。
+```bash
+# 方式一：命令行指定归档（优先级最高）
+python3 npps4-ctl.py restart --image-file /path/to/npps4-staging.tar.gz
 
-1. 检查 `/server_info.json` 和 `/api/v1/health`。Caddy 将普通请求转到游戏服，`/api/` 转到共享游戏服网络的 Admin API（默认 `51377`）。
-2. 打开 `/admin/`，确认登录、页面刷新、覆盖版本和差异展示正常。入口文件来自 `/srv/release-cache/web/current`。普通页面路径未命中文件时回退到入口页并返回 200。升级后若旧页面请求的 `/admin/assets/*` 文件返回 404，请刷新入口页。
-3. 验证 `/game-assets/` 的公开文件，按 `compiled/current` → `compiled/.previous-1` → `base-assets/current` 顺序查找。确认数据库、谱面目录、清单和历史路径不可直接访问。游戏服按编译目录、官方基线、`[download]` 分层读取。两种回退次序适用不同请求。
+# 方式二：写入 .env
+# SERVER_IMAGE_FILE=/path/to/npps4-staging.tar.gz
+python3 npps4-ctl.py restart
+```
 
-### 可选临时隧道
+脚本会执行 `docker load -i` 并校验输出恰好包含 1 个镜像（否则中止），随后仅使用该本地镜像按顺序重启服务。
 
-使用 `./npps4-ctl.sh start --use-temporary-url` 或 `.\npps4-ctl.ps1 start -UseTemporaryUrl`，`restart` 也接受该参数。首次启用且本地没有隧道镜像时脚本会构建它。`temp-tunnel` 通过 Caddy 内网端口 `8081` 对外公开整套入口，包括管理后台。请先配置管理员认证与 HTTPS Cookie。
+## 容器控制命令
 
-隧道通过公网 `/server_info.json` 校验后将地址写入 `runtime/tunnel-url.txt`，状态写入 `runtime/tunnel-state.json`。用 `url` 查询地址，超时后查看 `logs tunnel`。`TUNNEL_READY_TIMEOUT` 默认 45 秒，`CLOUDFLARED_PROTOCOL` 可选 `auto`、`http2`、`quic`。已运行的隧道可能在重启期间保留，地址存在不代表后端已恢复。要关闭隧道并仅在本地运行，请先 `stop` 再无隧道参数 `start`。
+默认直接调用 `docker`；POSIX 环境如需 `sudo` 可在命令前后加 `--sudo`（Windows 下不支持）。
 
-## 失败恢复
-
-| 现象 | 处理 |
+| 用途 | 命令 |
 | --- | --- |
-| 预检失败 | 此时脚本尚未停止运行中的服务。检查镜像、版本格式、来源、路径及密钥，修正后重试。 |
-| 一个包安装失败 | 保持后端和 Caddy 停止。两棵缓存树独立切换，失败的一棵保留原版本，另一棵可能已经更新。修正输入或恢复上次验证的完整版本组合与来源，重新执行 `restart`。不要手动删掉 `runtime/release-in-progress` 或强行改指针。 |
-| 服务未就绪 | 脚本尝试停下三个服务。查看日志，核对主数据、数据库迁移、权限、端口和镜像兼容性。必要时停服恢复与旧版匹配的配置、数据及运行目录备份，再重新安装旧组合。 |
-| 目录应用失败 | 查看 `status`、游戏服及 Admin API 日志并核对实际生效版本。修正暂存错误或在管理后台选择留存快照回滚。覆盖快照不会回滚镜像、发布包或玩家库。 |
+| 启动服务 | `python3 npps4-ctl.py start` |
+| 重启/应用新镜像或新资源 | `python3 npps4-ctl.py restart` |
+| 显式指定本地镜像标签（不联网） | `python3 npps4-ctl.py restart --image npps4:staging` |
+| 强制远程拉取镜像 | `python3 npps4-ctl.py restart --pull` |
+| 启用临时公网隧道 | `python3 npps4-ctl.py start --use-temporary-url` |
+| 停止全部服务（含隧道） | `python3 npps4-ctl.py stop` |
+| 查看状态与当前生效资源 | `python3 npps4-ctl.py status` |
+| 查看临时隧道地址 | `python3 npps4-ctl.py url` |
+| 查看/跟踪日志 | `python3 npps4-ctl.py logs [npps4\|admin-api\|caddy\|tunnel] [-f]` |
 
-更多实现细节和回归方法见[部署设计与验收](PLAN.md)。
+镜像解析优先级：`--image-file` > `--image` > `.env` `SERVER_IMAGE_FILE` > `.env` `SERVER_IMAGE`。常规 `.env` `SERVER_IMAGE` 与 `caddy` 默认使用 `pull --policy missing`（仅在 `--pull` 时切换为 `--policy always`）。
+
+## 网关路由与零重启热切换
+
+- Caddy 仅通过 `${CADDY_BIND_HOST:-127.0.0.1}:${CADDY_HOST_PORT:-8080}` 对外暴露单个入口。
+- `/api/*` → `admin-api:${ADMIN_API_PORT:51377}`；`/admin/*` → `/srv/admin-web`；`/game-assets/*` 按 `/compiled/current{path}` → `/compiled/.previous-1{path}` → `/resources{path}` → `=404` 查找；`/event-health` 与 `/event-health/*` 直接返回 `404`。
+- `compiled_assets` 命名卷挂载到 `/runtime/compiled`（`admin-api` 读写，`npps4` 与 `caddy` 只读）。管理后台「应用变更」原子切换 `compiled/current` 后，涉及游戏玩法的变更直连 `http://npps4:51376/event-health` 触发 4 域运行态加载校验；若返回 `503` 或超时则自动回滚至 `.previous-1`。
+- 如需修改本地 `config/config.toml` 或私钥，执行 `python3 npps4-ctl.py restart`。
+
+更多架构与验收细节见 [`PLAN.md`](PLAN.md)。

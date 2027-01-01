@@ -22,8 +22,16 @@
         respond 404
     }
 
+    handle /event-health {
+        respond 404
+    }
+
+    handle /event-health/* {
+        respond 404
+    }
+
     handle /api/* {
-        reverse_proxy npps4:{$ADMIN_API_PORT:51377}
+        reverse_proxy admin-api:{$ADMIN_API_PORT:51377}
     }
 
     handle /game-assets {
@@ -36,15 +44,8 @@
             path_regexp ^/((units|items)/assets/([A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.png|songs/assets/([A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(png|jpg|ogg|mp3)|(units|items|songs)/client/([A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.zip|events/client/([A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(zip|texb|imag))$
             not path_regexp (?i)(^|/)(beatmaps|catalog_meta\.json|assets_manifest\.json|manifest\.json|official_audio_index\.json)(/|$)
         }
-        @cache_updating file {
-            root /srv
-            try_files /runtime/release-in-progress
-        }
-        handle @cache_updating {
-            respond 503
-        }
         handle @public_game_asset {
-            try_files /compiled/current{path} /compiled/.previous-1{path} /release-cache/base-assets/current{path} =404
+            try_files /compiled/current{path} /compiled/.previous-1{path} /resources{path} =404
             file_server
         }
         handle {
@@ -53,14 +54,7 @@
     }
 
     handle_path /admin/* {
-        @cache_updating file {
-            root /srv
-            try_files /runtime/release-in-progress
-        }
-        handle @cache_updating {
-            respond 503
-        }
-        root * /srv/release-cache/web/current
+        root * /srv/admin-web
         @hidden path_regexp (^|/)\.
         handle @hidden {
             respond 404
